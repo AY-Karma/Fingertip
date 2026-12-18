@@ -8,7 +8,9 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Fingertip">
 <meta name="theme-color" content="#000000">
-<link rel="apple-touch-icon" href="/icon.png">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="stylesheet" href="/style.css">
 <title>Fingertip</title>
@@ -37,7 +39,7 @@
 </div>
 <button id="handle" aria-label="Show or hide toolbar">•••</button>
 
-<div id="sheet" hidden>
+<div id="sheet" class="sheet" hidden>
   <div class="card">
     <h2>Settings</h2>
     <label>Pointer speed <input id="sens" type="range" min="0.5" max="5" step="0.1"></label>
@@ -46,12 +48,25 @@
     <div class="help">
       <b>Trackpad:</b> drag to move · tap to click · hold, then drag to grab and move things · two-finger tap to right-click · two-finger drag to scroll · pinch to zoom · three-finger tap for the keyboard.<br>
       <b>Touch:</b> tap where you want to click · drag to drag · hold to right-click.<br>
-      <b>Zoom</b> button: magnify the picture on your phone only. Pinch to zoom, drag to look around, double-tap to zoom in or back out. Your PC is not touched. Tap Zoom again to control the PC.
+      <b>Zoom</b> button: magnify the picture on your phone only. Pinch to zoom, drag to look around, double-tap to zoom in or back out. Your PC is not touched. Tap Zoom again to control the PC.<br>
+      <b>Clipboard:</b> text you copy on the PC is put on your phone clipboard at your next touch. To send phone text to the PC, open Keys → <b>Paste from phone</b>.
     </div>
-    <p id="a2hs" class="help" hidden>Tip: in Safari tap <b>Share → Add to Home Screen</b> to open Fingertip full-screen like an app.</p>
+    <p id="a2hs" class="help" hidden></p>
     <div class="row">
       <button id="btnReconnect">Reconnect</button>
       <button id="btnClose" class="primary">Done</button>
+    </div>
+  </div>
+</div>
+
+<div id="pasteSheet" class="sheet" hidden>
+  <div class="card">
+    <h2>Phone clipboard → PC</h2>
+    <textarea id="pasteBox" rows="4" placeholder="Tap here, then tap Paste" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+    <label class="row"><input id="pasteAuto" type="checkbox" checked> Also paste it on the PC</label>
+    <div class="row">
+      <button id="pasteCancel">Cancel</button>
+      <button id="pasteSend" class="primary">Send</button>
     </div>
   </div>
 </div>

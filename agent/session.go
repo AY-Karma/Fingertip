@@ -2,9 +2,9 @@ package main
 
 import (
 	"bufio"
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -20,6 +20,7 @@ import (
 
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
+	"github.com/pion/interceptor/pkg/nack"
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
@@ -31,7 +32,10 @@ func newAPI() *webrtc.API {
 		log.Fatal(err)
 	}
 	ir := &interceptor.Registry{}
-	if err := webrtc.RegisterDefaultInterceptors(m, ir); err != nil { // NACK responder etc.
+	// NACK responder etc. It keeps the last 4096 packets (~2 s at 20 Mbit/s), so
+	// resends still work when a busy 2.4 GHz link has long delays.
+	if err := webrtc.RegisterDefaultInterceptorsWithOptions(m, ir,
+		webrtc.WithNackResponderOptions(nack.ResponderSize(4096))); err != nil {
 		log.Fatal(err)
 	}
 	se := webrtc.SettingEngine{}
@@ -42,6 +46,9 @@ func newAPI() *webrtc.API {
 	se.SetICEUDPMux(udpMux)
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
 	se.SetICEMulticastDNSMode(ice.MulticastDNSModeQueryOnly) // resolve Safari's .local candidates
+	// Notice a phone that vanished without saying bye (app frozen, Wi-Fi gone)
+	// within ~3 s instead of ~5 s, so the PC stops capturing sooner.
+	se.SetICETimeouts(3*time.Second, 6*time.Second, time.Second)
 	return webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(ir), webrtc.WithSettingEngine(se))
 }
 
@@ -53,12 +60,34 @@ type session struct {
 	in    *inputState
 
 	mu     sync.Mutex
-	cmd    *exec.Cmd
 	dc     *webrtc.DataChannel
 	closed bool
 	frames atomic.Int64
 	bytes  atomic.Int64
 	plis   atomic.Int64
+
+	// encoder (encoder.go); guarded by mu
+	live, next *encoder // streaming now / starting up to replace it
+	wantCfg    encCfg
+	lastSwitch time.Time
+	failures   []time.Time
+	keyframes  int
+	ladder     []encCfg
+	rc         rateCtl
+	writeMu    sync.Mutex // serialises frame writes and encoder hand-over
+	lastWrite  time.Time  // guarded by writeMu
+	// The encoder starts as soon as the offer arrives, in parallel with the
+	// connection handshake. Frames made before the phone is connected wait in
+	// pending (guarded by writeMu) and go out the moment it is.
+	connected bool
+	pending   []media.Sample
+	offerAt   time.Time
+	shown     bool // first frame delivered (for the log)
+
+	// clipboard (clipsync.go); guarded by mu
+	clipOwnSeq uint32 // clipboard sequence number after we wrote the phone's text
+	clipID     int    // phone -> PC transfer being assembled
+	clipParts  []string
 }
 
 var (
@@ -111,19 +140,23 @@ func handleOffer(w http.ResponseWriter, r *http.Request, api *webrtc.API, ff str
 	}
 	curMu.Lock()
 	nextID++
-	s := &session{id: nextID, pc: pc, track: track, ff: ff, in: &inputState{}}
+	s := &session{id: nextID, pc: pc, track: track, ff: ff, in: &inputState{}, ladder: buildLadder(), offerAt: time.Now()}
+	s.rc = rateCtl{idx: min(startRung(), len(s.ladder)-1), upWait: 6}
+	s.wantCfg = s.ladder[s.rc.idx]
 	cur = s
 	curMu.Unlock()
 
-	go func() { // drain RTCP (feeds the NACK responder), count keyframe requests
+	go func() { // drain RTCP (feeds the NACK responder), answer keyframe requests
 		for {
 			pkts, _, err := sender.ReadRTCP()
 			if err != nil {
 				return
 			}
 			for _, p := range pkts {
-				if _, ok := p.(*rtcp.PictureLossIndication); ok {
+				switch p.(type) {
+				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
 					s.plis.Add(1)
+					s.requestKeyframe("phone lost part of the picture")
 				}
 			}
 		}
@@ -133,8 +166,9 @@ func handleOffer(w http.ResponseWriter, r *http.Request, api *webrtc.API, ff str
 		log.Printf("[s%d] %s", s.id, st)
 		switch st {
 		case webrtc.PeerConnectionStateConnected:
-			go s.runFFmpeg()
+			go s.markConnected()
 			go s.cursorLoop()
+			go s.clipLoop()
 		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed, webrtc.PeerConnectionStateDisconnected:
 			go s.close(st.String())
 		}
@@ -147,6 +181,7 @@ func handleOffer(w http.ResponseWriter, r *http.Request, api *webrtc.API, ff str
 		s.dc = dc
 		s.mu.Unlock()
 		dc.OnMessage(func(m webrtc.DataChannelMessage) { s.handleCtl(dc, m.Data) })
+		dc.OnOpen(func() { s.sendRate() })
 	})
 
 	if err := pc.SetRemoteDescription(offer); err != nil {
@@ -166,9 +201,12 @@ func handleOffer(w http.ResponseWriter, r *http.Request, api *webrtc.API, ff str
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	go s.switchEncoder(s.wantCfg, "phone connecting") // warm up while the handshake runs
 	<-gather
 	log.Printf("[s%d] phone connected from %s", s.id, r.RemoteAddr)
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Session", strconv.Itoa(s.id)) // the phone quotes it when it says bye
+	w.Header().Set("X-Build", webBuild)             // the phone reloads itself when this changes
 	json.NewEncoder(w).Encode(pc.LocalDescription())
 }
 
@@ -185,6 +223,11 @@ type ctlMsg struct {
 	S    string   `json:"s"`
 	Mods []uint16 `json:"mods"`
 	T0   float64  `json:"t0"`
+	Q    quality  `json:"q"`  // "q": connection report
+	ID   int      `json:"id"` // "clip": transfer id, chunk index, chunk count
+	I    int      `json:"i"`
+	N    int      `json:"n"`
+	Pst  bool     `json:"paste"` // "clip": also press Ctrl+V once it's on the clipboard
 }
 
 func (s *session) handleCtl(dc *webrtc.DataChannel, data []byte) {
@@ -212,6 +255,14 @@ func (s *session) handleCtl(dc *webrtc.DataChannel, data []byte) {
 		typeText(m.S)
 	case "release":
 		s.in.releaseAll()
+	case "bye": // the app went to the background or closed: stop capturing now
+		go s.close("phone left")
+	case "q": // connection report, about once a second
+		s.onQuality(m.Q)
+	case "kf": // the phone's picture is stuck
+		s.requestKeyframe("phone picture stuck")
+	case "clip": // phone clipboard -> PC clipboard
+		s.onClipChunk(m)
 	}
 }
 
@@ -246,102 +297,26 @@ func (s *session) close(why string) {
 		return
 	}
 	s.closed = true
-	cmd := s.cmd
+	encs := []*encoder{s.live, s.next}
+	rung := s.rc.idx
 	s.mu.Unlock()
 	log.Printf("[s%d] closing (%s)", s.id, why)
 	s.in.releaseAll() // never leave a key or mouse button stuck down
-	if cmd != nil && cmd.Process != nil {
-		cmd.Process.Kill()
+	for _, e := range encs {
+		if e != nil && e.cmd.Process != nil {
+			e.cmd.Process.Kill()
+		}
 	}
 	s.pc.Close()
 	curMu.Lock()
 	if cur == s {
 		cur = nil
 	}
+	lastRung, lastRungAt = rung, time.Now()
 	curMu.Unlock()
 }
 
-// ---------- capture + encode ----------
-
-func ffmpegArgs() []string {
-	return []string{"-hide_banner", "-loglevel", "warning",
-		"-fflags", "nobuffer", "-probesize", "32", "-analyzeduration", "0",
-		// dup_frames=0: when nothing on screen changes, no frames are captured,
-		// encoded or sent, so a still desktop costs almost nothing.
-		"-f", "lavfi", "-i", fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=1:dup_frames=0", *flagOutput, *flagFPS),
-		"-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0",
-		"-rc", "cbr", "-b:v", *flagBitrate, "-maxrate", *flagBitrate, "-bufsize", bufsize(),
-		"-bf", "0", "-g", strconv.Itoa(*flagGOP), "-profile:v", "baseline",
-		"-intra-refresh", "1", "-single-slice-intra-refresh", "1",
-		// FLV is length-prefixed, so each frame is forwarded the moment it is complete.
-		"-flush_packets", "1", "-flvflags", "no_duration_filesize", "-f", "flv", "pipe:1"}
-}
-
-// bufsize: -bufsize if given, else one frame's worth of -bitrate (e.g. 8M @ 60 fps = 133k),
-// so every frame is about the same size and Wi-Fi never sees bursts.
-func bufsize() string {
-	if *flagBufsize != "" {
-		return *flagBufsize
-	}
-	s := strings.TrimSpace(*flagBitrate)
-	mult := 1.0
-	switch {
-	case strings.HasSuffix(s, "M"), strings.HasSuffix(s, "m"):
-		mult, s = 1e6, s[:len(s)-1]
-	case strings.HasSuffix(s, "k"), strings.HasSuffix(s, "K"):
-		mult, s = 1e3, s[:len(s)-1]
-	}
-	v, err := strconv.ParseFloat(s, 64)
-	if err != nil || v <= 0 || *flagFPS <= 0 {
-		return "140k"
-	}
-	return strconv.Itoa(int(v*mult/float64(*flagFPS))+1)
-}
-
-func (s *session) runFFmpeg() {
-	s.mu.Lock()
-	if s.closed || s.cmd != nil {
-		s.mu.Unlock()
-		return
-	}
-	cmd := exec.Command(s.ff, ffmpegArgs()...)
-	cmd.Stderr = prefixWriter{fmt.Sprintf("[s%d ffmpeg] ", s.id)}
-	out, err := cmd.StdoutPipe()
-	if err == nil {
-		err = cmd.Start()
-	}
-	if err != nil {
-		s.mu.Unlock()
-		log.Printf("[s%d] ffmpeg: %v", s.id, err)
-		return
-	}
-	attachToJob(cmd.Process) // ffmpeg dies with the agent
-	s.cmd = cmd
-	s.mu.Unlock()
-
-	var last time.Time
-	err = pumpFLV(out, func(au []byte) {
-		now := time.Now()
-		d := time.Second / time.Duration(*flagFPS)
-		if !last.IsZero() {
-			d = now.Sub(last)
-		}
-		last = now
-		s.frames.Add(1)
-		s.bytes.Add(int64(len(au)))
-		if err := s.track.WriteSample(media.Sample{Data: au, Duration: d}); err != nil && !errors.Is(err, io.ErrClosedPipe) {
-			log.Printf("[s%d] write: %v", s.id, err)
-		}
-	})
-	cmd.Wait()
-	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if !closed {
-		log.Printf("[s%d] capture stopped unexpectedly (%v); disconnecting so the phone reconnects", s.id, err)
-		s.close("capture ended")
-	}
-}
+// ---------- FLV -> H.264 access units ----------
 
 // pumpFLV turns ffmpeg's FLV output into Annex-B access units, one per frame.
 func pumpFLV(r io.Reader, emit func([]byte)) error {
@@ -452,6 +427,15 @@ func findFFmpeg() string {
 	if *flagFFmpeg != "" {
 		return *flagFFmpeg
 	}
+	// A portable copy next to fingertip.exe wins (see package.ps1), then PATH, then WinGet.
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		for _, p := range []string{filepath.Join(dir, "ffmpeg.exe"), filepath.Join(dir, "ffmpeg", "ffmpeg.exe")} {
+			if _, err := os.Stat(p); err == nil {
+				return p
+			}
+		}
+	}
 	if p, err := exec.LookPath("ffmpeg"); err == nil {
 		return p
 	}
@@ -466,4 +450,24 @@ func findFFmpeg() string {
 	}
 	log.Fatal("ffmpeg not found; install it (winget install Gyan.FFmpeg) or pass -ffmpeg C:\\path\\to\\ffmpeg.exe")
 	return ""
+}
+
+// byeHandler lets the phone end its session with a beacon as it is hidden, in
+// case the data channel message can't get out first. It only closes the
+// session the phone names, so a late beacon can't end a newer connection.
+func byeHandler(token string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("k")), []byte(token)) != 1 {
+			http.Error(w, "not paired", http.StatusUnauthorized)
+			return
+		}
+		id, _ := strconv.Atoi(r.URL.Query().Get("s"))
+		curMu.Lock()
+		s := cur
+		curMu.Unlock()
+		if s != nil && s.id == id {
+			go s.close("phone left")
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}
 }

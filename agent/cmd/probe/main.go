@@ -4,6 +4,10 @@
 //	go run ./cmd/probe -key <pairing key>
 //
 // It nudges the mouse 3 px right and back, so the cursor ends where it started.
+//
+// With -full it also checks the reliability features: a keyframe request (PLI)
+// gets a fresh keyframe, bad connection reports lower the bitrate, and the
+// clipboard syncs both ways (this replaces the PC clipboard's text).
 package main
 
 import (
@@ -13,9 +17,12 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os/exec"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -23,6 +30,7 @@ func main() {
 	url := flag.String("url", "http://localhost:8080", "agent base URL")
 	key := flag.String("key", "", "pairing key (from %APPDATA%\\Fingertip\\config.json)")
 	dur := flag.Duration("d", 4*time.Second, "receive duration")
+	full := flag.Bool("full", false, "also test keyframe requests, adaptive bitrate and clipboard sync")
 	flag.Parse()
 
 	// 1. An unpaired client must be refused.
@@ -42,7 +50,10 @@ func main() {
 	dc, _ := pc.CreateDataChannel("ctl", nil)
 
 	var mu sync.Mutex
-	var frames, bytesIn, pongs, curs int
+	var frames, bytesIn, pongs, curs, keyframes int
+	var rates []string
+	var frameTimes []time.Time
+	var clips []string
 	dc.OnOpen(func() {
 		for i := 0; i < 5; i++ {
 			dc.SendText(fmt.Sprintf(`{"t":"ping","t0":%d}`, time.Now().UnixMilli()))
@@ -53,7 +64,11 @@ func main() {
 		dc.SendText(`{"t":"mv","dx":-3,"dy":0}`)
 	})
 	dc.OnMessage(func(m webrtc.DataChannelMessage) {
-		var p struct{ T string }
+		var p struct {
+			T         string
+			S         string
+			Kbps, Fps int
+		}
 		json.Unmarshal(m.Data, &p)
 		mu.Lock()
 		switch p.T {
@@ -61,18 +76,30 @@ func main() {
 			pongs++
 		case "cur":
 			curs++
+		case "rate":
+			rates = append(rates, fmt.Sprintf("%d kbps @ %d", p.Kbps, p.Fps))
+		case "clip":
+			clips = append(clips, p.S)
 		}
 		mu.Unlock()
 	})
+	var ssrc uint32
 	pc.OnTrack(func(t *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
+		mu.Lock()
+		ssrc = uint32(t.SSRC())
+		mu.Unlock()
 		for {
 			p, _, err := t.ReadRTP()
 			if err != nil {
 				return
 			}
 			mu.Lock()
+			if isSPS(p.Payload) { // the agent sends SPS/PPS with every keyframe
+				keyframes++
+			}
 			bytesIn += len(p.Payload)
 			if p.Marker {
+				frameTimes = append(frameTimes, time.Now())
 				frames++
 			}
 			mu.Unlock()
@@ -110,4 +137,81 @@ func main() {
 	s := dur.Seconds()
 	fmt.Printf("video:            %.1f fps, %.2f Mbit/s\n", float64(frames-f0)/s, float64(bytesIn-b0)*8/s/1e6)
 	fmt.Printf("control channel:  %d pongs (want 5), %d cursor updates (want >= 1)\n", pongs, curs)
+	if !*full {
+		return
+	}
+	mu.Unlock()
+	defer mu.Lock()
+
+	// 2. A keyframe request must bring a new keyframe within ~1 s.
+	get := func() (int, int, int) { mu.Lock(); defer mu.Unlock(); return keyframes, len(rates), len(clips) }
+	k0, _, _ := get()
+	pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: ssrc}})
+	t0 := time.Now()
+	for time.Since(t0) < 3*time.Second {
+		if k, _, _ := get(); k > k0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	k1, _, _ := get()
+	fmt.Printf("keyframe request: %d new keyframe(s) after %v (want >= 1, < 1.5 s)\n", k1-k0, time.Since(t0).Round(10*time.Millisecond))
+	time.Sleep(500 * time.Millisecond)
+	mu.Lock()
+	var gap time.Duration
+	n := 0
+	for i := 1; i < len(frameTimes); i++ {
+		if frameTimes[i].After(t0) {
+			gap = max(gap, frameTimes[i].Sub(frameTimes[i-1]))
+			n++
+		}
+	}
+	mu.Unlock()
+	fmt.Printf("during the switch: %d frames, longest gap %v (a still screen sends nothing, so gaps then are normal)\n", n, gap.Round(time.Millisecond))
+
+	// 3. Bad connection reports must step the bitrate down.
+	time.Sleep(2500 * time.Millisecond) // let the controller settle after that switch
+	_, r0, _ := get()
+	for i := 0; i < 3; i++ {
+		dc.SendText(`{"t":"q","q":{"pk":900,"ls":90,"nk":120,"jb":140,"rtt":90,"fz":0,"kbps":15000}}`)
+		time.Sleep(time.Second)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	mu.Lock()
+	fmt.Printf("adaptive bitrate: steps %v (want a lower step after the bad reports; %d new)\n", rates, len(rates)-r0)
+	mu.Unlock()
+
+	// 4. Clipboard: phone -> PC, no echo back, then PC -> phone.
+	tag := fmt.Sprintf("fingertip-probe-%d", time.Now().UnixNano())
+	dc.SendText(fmt.Sprintf(`{"t":"clip","id":1,"i":0,"n":1,"s":%q,"paste":false}`, tag+"-to-pc"))
+	time.Sleep(1200 * time.Millisecond)
+	out, _ := exec.Command("powershell", "-NoProfile", "-Command", "Get-Clipboard").Output()
+	_, _, c0 := get()
+	fmt.Printf("clipboard to PC:  %v (want true); echoed back to phone: %d (want 0)\n", strings.TrimSpace(string(out)) == tag+"-to-pc", c0)
+	exec.Command("powershell", "-NoProfile", "-Command", "Set-Clipboard -Value '"+tag+"-to-phone'").Run()
+	time.Sleep(1200 * time.Millisecond)
+	mu.Lock()
+	got := len(clips) > 0 && clips[len(clips)-1] == tag+"-to-phone"
+	mu.Unlock()
+	fmt.Printf("clipboard to phone: %v (want true)\n", got)
+}
+
+// isSPS reports whether an H.264 RTP payload carries an SPS (single NAL or STAP-A).
+func isSPS(p []byte) bool {
+	if len(p) < 1 {
+		return false
+	}
+	switch p[0] & 0x1f {
+	case 7:
+		return true
+	case 24: // STAP-A: [hdr][len16][nal]...
+		for i := 1; i+2 < len(p); {
+			l := int(p[i])<<8 | int(p[i+1])
+			if p[i+2]&0x1f == 7 {
+				return true
+			}
+			i += 2 + l
+		}
+	}
+	return false
 }

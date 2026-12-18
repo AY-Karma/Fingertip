@@ -34,15 +34,19 @@ const pairKey = (() => {
 let statusText = '', warnText = '';
 function setStatus(t) { statusText = t; renderStatus(); }
 function renderStatus() {
-  const t = statusText || warnText;
-  statusEl.hidden = !t;
-  statusEl.textContent = t;
-  statusEl.classList.toggle('warn', !statusText && !!warnText);
+  // A weak-Wi-Fi warning shows only as a small yellow dot in the corner.
+  const reduced = S.rate && S.rate.kbps < S.rate.top; // the PC lowered quality for the Wi-Fi
+  const dot = !statusText && (!!warnText || reduced);
+  statusEl.hidden = !statusText && !dot;
+  statusEl.textContent = dot ? '' : statusText;
+  statusEl.setAttribute('aria-label', dot ? warnText || 'Wi-Fi is limiting quality' : '');
+  statusEl.classList.toggle('dot', dot);
 }
 
 // ---------- connection ----------
-let pc = null, dc = null, retry = 0, retryTimer = 0, pingTimer = 0, wakeLock = null;
-const S = { rtt: null, offset: null, bestRtt: Infinity };
+let appBuild = null; // the PC's app version this page was loaded with
+let pc = null, dc = null, retry = 0, retryTimer = 0, pingTimer = 0, statsTimer = 0, wakeLock = null, sessionId = '';
+const S = { rtt: null, rttMax: 0, offset: null, bestRtt: Infinity, rate: null, stuck: 0 };
 
 function send(o) { if (dc && dc.readyState === 'open') dc.send(JSON.stringify(o)); }
 
@@ -61,14 +65,17 @@ async function connect() {
   } catch {}
   dc = myPc.createDataChannel('ctl', { ordered: true });
   dc.onopen = () => {
-    ping(); pingTimer = setInterval(ping, 1000);
+    ping(); pingTimer = setInterval(ping, 500);
+    clearInterval(statsTimer); statsTimer = setInterval(report, 1000);
   };
   dc.onmessage = (e) => {
     const m = JSON.parse(e.data);
     if (m.t === 'cur') view.follow(m.x, m.y);
+    else if (m.t === 'clip') clipFromPC(m);
+    else if (m.t === 'rate') { S.rate = m; renderStatus(); }
     else if (m.t === 'pong') {
       const rtt = now() - m.t0;
-      S.rtt = rtt;
+      S.rtt = rtt; S.rttMax = Math.max(S.rttMax || 0, rtt);
       if (rtt <= S.bestRtt) { S.bestRtt = rtt; S.offset = m.host - (m.t0 + rtt / 2); }
     }
   };
@@ -87,9 +94,13 @@ async function connect() {
   };
   try {
     await myPc.setLocalDescription(await myPc.createOffer());
+    // The PC is on the same Wi-Fi, so the phone's own local address is all it
+    // needs. Go as soon as one is known instead of waiting for every network
+    // (cellular too) to finish.
     await new Promise((res) => {
       if (myPc.iceGatheringState === 'complete') return res();
       myPc.addEventListener('icegatheringstatechange', () => myPc.iceGatheringState === 'complete' && res());
+      myPc.addEventListener('icecandidate', (e) => e.candidate && setTimeout(res, 150));
       setTimeout(res, 1500);
     });
     const r = await fetch('/offer', {
@@ -100,6 +111,11 @@ async function connect() {
     if (r.status === 401) { setStatus('This phone is not paired. Scan the QR code shown on your PC.'); return; }
     if (!r.ok) throw new Error('PC said ' + r.status);
     if (myPc !== pc) return;
+    sessionId = r.headers.get('X-Session') || '';
+    // The PC was restarted with a newer phone app: load it.
+    const build = r.headers.get('X-Build');
+    if (build && appBuild && build !== appBuild) { teardown(true); location.reload(); return; }
+    appBuild = appBuild || build;
     await myPc.setRemoteDescription(await r.json());
   } catch (err) {
     if (myPc === pc) { setStatus("Can't reach your PC. Is Fingertip running, and are you on the same Wi-Fi?"); scheduleRetry(); }
@@ -114,12 +130,19 @@ function scheduleRetry() {
   retryTimer = setTimeout(connect, wait);
 }
 
-function teardown() {
-  clearInterval(pingTimer);
-  if (dc && dc.readyState === 'open') { try { dc.send('{"t":"release"}'); } catch {} }
+// teardown closes the connection. leaving=true means the app is going to the
+// background: tell the PC to stop capturing right away, by the data channel
+// and, in case iOS freezes the page before that gets out, by a beacon.
+function teardown(leaving = false) {
+  clearInterval(pingTimer); clearInterval(statsTimer);
+  if (dc && dc.readyState === 'open') { try { dc.send('{"t":"release"}'); if (leaving) dc.send('{"t":"bye"}'); } catch {} }
+  if (leaving && pc && sessionId && navigator.sendBeacon) {
+    try { navigator.sendBeacon(`/bye?k=${encodeURIComponent(pairKey)}&s=${sessionId}`); } catch {}
+  }
+  sessionId = '';
   if (pc) { const old = pc; pc = null; try { old.close(); } catch {} }
   dc = null;
-  S.bestRtt = Infinity; S.offset = null;
+  S.bestRtt = Infinity; S.offset = null; S.rate = null; S.stuck = 0; prevStats = null;
 }
 
 const now = () => performance.timeOrigin + performance.now();
@@ -129,15 +152,20 @@ async function keepAwake() {
   try { if ('wakeLock' in navigator && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.onrelease = () => (wakeLock = null); } } catch {}
 }
 
-// The PC stops capturing while the phone is locked or the app is in the background.
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) { clearTimeout(retryTimer); teardown(); }
-  else { retry = 0; connect(); }
-});
+// While the phone is locked or the app is in the background nothing runs: no
+// connection, no pings, no timers, and the PC stops capturing. Coming back
+// connects again at once.
+function leave() { clearTimeout(retryTimer); teardown(true); warnText = ''; statsEl.hidden = true; }
+function comeBack() { if (!document.hidden && !pc) { retry = 0; connect(); } }
+document.addEventListener('visibilitychange', () => (document.hidden ? leave() : comeBack()));
+addEventListener('pagehide', leave);
+addEventListener('pageshow', comeBack);
 
 // ---------- connection quality + stats ----------
+// Once a second the phone tells the PC what it actually received. The PC uses
+// it to lower the bitrate when the Wi-Fi struggles and raise it when it clears.
 let prevStats = null;
-setInterval(async () => {
+async function report() {
   if (!pc || pc.connectionState !== 'connected') { warnText = ''; renderStatus(); statsEl.hidden = true; return; }
   let inb = null, pair = null;
   (await pc.getStats()).forEach((s) => {
@@ -148,47 +176,79 @@ setInterval(async () => {
   const p = prevStats; prevStats = inb;
   if (!p) return;
   const dt = (inb.timestamp - p.timestamp) / 1000;
-  const recv = inb.packetsReceived - p.packetsReceived, lost = Math.max(0, inb.packetsLost - p.packetsLost);
+  if (dt <= 0) return;
+  const d = (k) => Math.max(0, (inb[k] || 0) - (p[k] || 0));
+  const recv = d('packetsReceived'), lost = d('packetsLost');
   const lossPct = recv + lost ? (100 * lost) / (recv + lost) : 0;
-  const fps = (inb.framesDecoded - p.framesDecoded) / dt;
-  const mbps = ((inb.bytesReceived - p.bytesReceived) * 8) / dt / 1e6;
-  const de = inb.jitterBufferEmittedCount - p.jitterBufferEmittedCount;
-  const jb = de > 0 ? ((inb.jitterBufferDelay - p.jitterBufferDelay) / de) * 1000 : 0;
-  const rtt = pair && pair.currentRoundTripTime != null ? pair.currentRoundTripTime * 1000 : S.rtt;
-  const weak = lossPct > 2 || (rtt != null && rtt > 40) || jb > 90;
+  const decoded = d('framesDecoded'), fps = decoded / dt;
+  const mbps = (d('bytesReceived') * 8) / dt / 1e6;
+  const de = d('jitterBufferEmittedCount');
+  const jb = de > 0 ? (d('jitterBufferDelay') / de) * 1000 : 0;
+  const iceRtt = pair && pair.currentRoundTripTime != null ? pair.currentRoundTripTime * 1000 : null;
+  const rtt = S.rttMax || S.rtt || iceRtt || 0; S.rttMax = 0;
+  send({ t: 'q', q: { pk: recv, ls: lost, nk: d('nackCount'), jb, rtt, fz: d('freezeCount'), kbps: mbps * 1000 } });
+  // Backup for a lost keyframe request: video arriving but nothing decoding.
+  S.stuck = recv > 20 && decoded === 0 ? S.stuck + 1 : 0;
+  if (S.stuck >= 2) { S.stuck = 0; send({ t: 'kf' }); }
+  const weak = lossPct > 2 || rtt > 40 || jb > 90;
   warnText = weak ? 'Weak Wi-Fi: keep your phone on the 5 GHz network' : '';
   renderStatus();
   statsEl.hidden = !cfg.stats;
   if (cfg.stats) {
+    const r = S.rate;
     statsEl.textContent =
       `${inb.frameWidth}x${inb.frameHeight}  ${fps.toFixed(0)} fps  ${mbps.toFixed(1)} Mbit/s\n` +
-      `buffer ${jb.toFixed(0)} ms  rtt ${rtt == null ? '?' : rtt.toFixed(0)} ms  loss ${lossPct.toFixed(1)}%\n` +
+      `buffer ${jb.toFixed(0)} ms  rtt ${rtt.toFixed(0)} ms  loss ${lossPct.toFixed(1)}%\n` +
+      (r ? `quality ${(r.kbps / 1000).toFixed(1)}/${(r.top / 1000).toFixed(0)} Mbit/s @ ${r.fps}\n` : '') +
       `zoom ${view.z.toFixed(2)}×  mode ${cfg.mode}`;
   }
-}, 2000);
+}
 
 // ---------- view: fit, zoom and pan ----------
+// iPhone safe-area insets (notch, home bar). The picture is fitted inside them so
+// the PC's edges (taskbar, close buttons) don't sit under iOS's edge-swipe zones.
+const safeProbe = document.createElement('div');
+safeProbe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;padding:' +
+  'env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)';
+document.body.appendChild(safeProbe);
+function safeInsets() {
+  const s = getComputedStyle(safeProbe), n = (v) => parseFloat(v) || 0;
+  return { t: n(s.paddingTop), r: n(s.paddingRight), b: n(s.paddingBottom), l: n(s.paddingLeft) };
+}
+const EDGE_SNAP = 6; // points: a touch this close to (or past) the picture's edge hits the PC's edge pixel
 const view = {
   z: 1, px: 0, py: 0, cw: 0, ch: 0, cx: 0.5, cy: 0.5,
+  ax: 0, ay: 0, aw: 1, ah: 1, // the safe area the picture lives in
   layout() {
     const vw = video.videoWidth || 16, vh = video.videoHeight || 9;
-    const W = innerWidth, H = innerHeight;
-    const s = Math.min(W / vw, H / vh);
+    const W = innerWidth, H = innerHeight, ins = safeInsets();
+    this.ax = ins.l; this.ay = ins.t; this.aw = Math.max(1, W - ins.l - ins.r); this.ah = Math.max(1, H - ins.t - ins.b);
+    const s = Math.min(this.aw / vw, this.ah / vh);
     this.cw = vw * s; this.ch = vh * s;
     video.style.width = this.cw + 'px'; video.style.height = this.ch + 'px';
-    this.clamp(); this.apply();
+    this.clamp(); this.apply(); placeHandle();
   },
+  // Centre the picture in the safe area; when zoomed, pan only as far as keeps
+  // the PC's edges reachable inside it.
   clamp() {
-    const W = innerWidth, H = innerHeight, w = this.cw * this.z, h = this.ch * this.z;
-    this.px = w <= W ? (W - w) / 2 : Math.min(0, Math.max(W - w, this.px));
-    this.py = h <= H ? (H - h) / 2 : Math.min(0, Math.max(H - h, this.py));
+    const w = this.cw * this.z, h = this.ch * this.z;
+    this.px = w <= this.aw ? this.ax + (this.aw - w) / 2 : Math.min(this.ax, Math.max(this.ax + this.aw - w, this.px));
+    this.py = h <= this.ah ? this.ay + (this.ah - h) / 2 : Math.min(this.ay, Math.max(this.ay + this.ah - h, this.py));
   },
   apply() {
     video.style.transform = `translate(${this.px}px, ${this.py}px) scale(${this.z})`;
     $('btnFit').hidden = this.z <= 1.01;
   },
-  // screen point -> 0..1 on the PC screen
-  toPC(x, y) { return [(x - this.px) / (this.z * this.cw), (y - this.py) / (this.z * this.ch)]; },
+  // screen point -> 0..1 on the PC screen. Touches on the black bars, or just
+  // inside the picture's edge, land exactly on the edge (taskbar, close button,
+  // scrollbars), since fingers can't hit a 1-pixel target.
+  toPC(x, y) {
+    const w = this.z * this.cw, h = this.z * this.ch;
+    let nx = (x - this.px) / w, ny = (y - this.py) / h;
+    if (x - this.px < EDGE_SNAP) nx = 0; else if (this.px + w - x < EDGE_SNAP) nx = 1;
+    if (y - this.py < EDGE_SNAP) ny = 0; else if (this.py + h - y < EDGE_SNAP) ny = 1;
+    return [Math.min(1, Math.max(0, nx)), Math.min(1, Math.max(0, ny))];
+  },
   pinch(z0, px0, py0, m0x, m0y, mx, my, scale) {
     const z = Math.min(5, Math.max(1, z0 * scale));
     const nx = (m0x - px0) / z0, ny = (m0y - py0) / z0; // content point under the fingers
@@ -198,7 +258,9 @@ const view = {
   // keep the PC cursor in view while zoomed in
   follow(x, y) {
     this.cx = x; this.cy = y;
-    if (this.z <= 1.01 || gesture.pinching || zoomMode) return; // in Zoom mode you steer the view yourself
+    // Only in Trackpad mode. In Touch mode and Zoom mode you point at the picture
+    // yourself, and moving it under your finger sends taps and drags astray.
+    if (this.z <= 1.01 || gesture.pinching || zoomMode || cfg.mode === 'touch') return;
     const W = innerWidth, H = innerHeight;
     const X = this.px + this.z * x * this.cw, Y = this.py + this.z * y * this.ch;
     const mx = W * 0.22, my = H * 0.22;
@@ -285,6 +347,7 @@ function zoomTouch(type, e) {
 surface.addEventListener('touchstart', (e) => {
   e.preventDefault();
   cancelAnimationFrame(momentum); momentum = 0;
+  if (!$('keys').hidden && !kbdOpen) showKeys(false); // back on the screen: close the Keys bar
   if (zoomMode) return zoomTouch('start', e);
   const p = pts(e), t = performance.now();
   if (p.length === 1 && !gesture.kind) {
@@ -367,9 +430,19 @@ function onEnd(e) {
     if (t - g.t0 < 400) toggleKeyboard();
   }
 }
+// iOS cancels a touch when one of its own edge swipes (home bar, Control Centre)
+// takes over. That must never count as a tap: just let go of anything held.
+function onCancel(e) {
+  e.preventDefault();
+  if (zoomMode) { zg = null; return; }
+  if (e.touches.length > 0) return;
+  const kind = gesture.kind;
+  gesture.kind = null; gesture.pinching = false;
+  if (kind === 'one') { clearTimeout(g.hold); if (g.dragging) send({ t: 'btn', b: 'l', d: false }); }
+}
 surface.addEventListener('touchend', onEnd, { passive: false });
-surface.addEventListener('touchcancel', onEnd, { passive: false });
-document.addEventListener('gesturestart', (e) => e.preventDefault()); // block Safari page zoom
+surface.addEventListener('touchcancel', onCancel, { passive: false });
+document.addEventListener('gesturestart', (e) => e.preventDefault()); // block page zoom (WebKit)
 
 // Momentum after a two-finger flick, like a real trackpad.
 function glide(vx, vy) {
@@ -436,7 +509,7 @@ function toggleKeyboard() {
   kbd.focus({ preventScroll: true });
 }
 kbd.addEventListener('focus', () => { kbdOpen = true; $('btnKbd').classList.add('on'); showKeys(true); });
-kbd.addEventListener('blur', () => { kbdOpen = false; $('btnKbd').classList.remove('on'); placeKeys(); });
+kbd.addEventListener('blur', () => { kbdOpen = false; $('btnKbd').classList.remove('on'); placeKeys(); bumpToolbar(); });
 
 // Keep the extra-keys bar sitting just above the iOS keyboard.
 function placeKeys() {
@@ -455,6 +528,7 @@ const KEY_BAR = [
   ['←', () => pressKey(VK.Left)], ['↑', () => pressKey(VK.Up)], ['↓', () => pressKey(VK.Down)], ['→', () => pressKey(VK.Right)],
   ['Copy', () => send({ t: 'combo', mods: [VK.Ctrl], s: 'c' }), true],
   ['Paste', () => send({ t: 'combo', mods: [VK.Ctrl], s: 'v' })],
+  ['Paste from phone', () => openPaste()],
   ['Undo', () => send({ t: 'combo', mods: [VK.Ctrl], s: 'z' })],
   ['Start', () => send({ t: 'combo', mods: [], vk: VK.Win })],
   ['Switch app', () => send({ t: 'combo', mods: [VK.Alt], vk: VK.Tab })],
@@ -474,12 +548,88 @@ for (const [label, act, sep] of KEY_BAR) {
   $('keys').appendChild(b);
 }
 
+// ---------- clipboard sync ----------
+// PC -> iPhone: text copied on the PC arrives here. iPhone browsers only let a page
+// write the clipboard during a touch (and, over plain http, only through the old
+// execCommand('copy')), so it's put on the iPhone clipboard at your next touch.
+const clipIn = { id: -1, parts: [] };
+let clipPending = null;
+function clipFromPC(m) {
+  if (m.i === 0) { clipIn.id = m.id; clipIn.parts = []; }
+  if (m.id !== clipIn.id || m.i !== clipIn.parts.length) return;
+  clipIn.parts.push(m.s);
+  if (clipIn.parts.length === m.n) { clipPending = clipIn.parts.join(''); clipIn.parts = []; }
+}
+const clipEl = document.createElement('div');
+clipEl.id = 'clipbuf';
+document.body.appendChild(clipEl);
+function copyToPhone(text) {
+  let ok = false;
+  try {
+    if (kbdOpen) { // copy through the focused keyboard box, so the keyboard stays up
+      kbd.value = text; kbd.setSelectionRange(0, text.length);
+      ok = document.execCommand('copy');
+      kbd.value = SENTINEL; kbd.setSelectionRange(SENTINEL.length, SENTINEL.length);
+    } else {
+      clipEl.textContent = text;
+      const sel = getSelection(), r = document.createRange();
+      r.selectNodeContents(clipEl); sel.removeAllRanges(); sel.addRange(r);
+      ok = document.execCommand('copy');
+      sel.removeAllRanges(); clipEl.textContent = '';
+    }
+  } catch {}
+  return ok;
+}
+document.addEventListener('touchend', () => {
+  if (clipPending == null) return;
+  const t = clipPending; clipPending = null;
+  if (copyToPhone(t)) flash('Copied from PC');
+}, true);
+
+// iPhone -> PC: a page can't read the clipboard on its own over http, so you
+// paste into a box and it's sent to the PC clipboard (and pasted there).
+const pasteSheet = $('pasteSheet'), pasteBox = $('pasteBox');
+let clipOutId = 0;
+function openPaste() {
+  pasteBox.value = '';
+  pasteSheet.hidden = false;
+  pasteBox.focus();
+}
+function closePaste() { pasteSheet.hidden = true; pasteBox.blur(); bumpToolbar(); }
+function sendClipToPC(text) {
+  if (!text) return;
+  const CH = 4000, n = Math.ceil(text.length / CH), id = ++clipOutId, paste = $('pasteAuto').checked;
+  for (let i = 0; i < n; i++) send({ t: 'clip', id, i, n, s: text.slice(i * CH, (i + 1) * CH), paste });
+  flash(paste ? 'Pasted on PC' : 'Copied to PC clipboard');
+}
+pasteBox.addEventListener('paste', (e) => {
+  const t = e.clipboardData && e.clipboardData.getData('text/plain');
+  if (!t) return; // let it land in the box; Send picks it up
+  e.preventDefault(); sendClipToPC(t); closePaste();
+});
+$('pasteSend').onclick = () => { sendClipToPC(pasteBox.value); closePaste(); };
+$('pasteCancel').onclick = closePaste;
+pasteSheet.addEventListener('click', (e) => { if (e.target === pasteSheet) closePaste(); });
+
 // ---------- toolbar + settings ----------
 function showKeys(on) {
   $('keys').hidden = !on;
   $('btnKeys').classList.toggle('on', on);
   placeKeys();
+  if (!on) bumpToolbar();
 }
+// The toolbar hides itself after a few idle seconds (••• brings it back).
+// It stays up while the Keys bar, the keyboard or Settings is open.
+const HIDE_MS = 4000;
+let hideTimer = 0;
+function bumpToolbar() {
+  clearTimeout(hideTimer);
+  hideTimer = setTimeout(() => {
+    if ($('keys').hidden && !kbdOpen && sheet.hidden && pasteSheet.hidden) $('toolbar').classList.add('hidden');
+  }, HIDE_MS);
+}
+$('toolbar').addEventListener('pointerdown', bumpToolbar);
+$('keys').addEventListener('pointerdown', bumpToolbar);
 function setMode(m) {
   cfg.mode = m; store.set('mode', m);
   document.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === m));
@@ -490,21 +640,44 @@ $('btnKbd').onclick = toggleKeyboard;
 $('btnKeys').onclick = () => showKeys($('keys').hidden);
 $('btnFit').onclick = () => view.reset();
 $('btnZoom').onclick = () => setZoomMode(!zoomMode);
-$('handle').onclick = () => $('toolbar').classList.toggle('hidden');
+// Park the ••• handle in the black bar beside the picture (landscape) so it
+// doesn't cover the PC's system tray and clock in the bottom-right corner.
+function placeHandle() {
+  const hd = $('handle'), W = innerWidth, H = innerHeight;
+  const rightGap = W - (view.ax + (view.aw + view.cw) / 2); // black bar right of the fitted picture
+  hd.style.right = hd.style.bottom = '';
+  if (rightGap >= hd.offsetWidth + 8) {
+    hd.style.right = Math.max(4, (rightGap - hd.offsetWidth) / 2) + 'px';
+    hd.style.bottom = Math.round(H * 0.18) + 'px'; // below the notch, clear of the rounded corner
+  }
+}
+$('handle').onclick = () => { if (!$('toolbar').classList.toggle('hidden')) bumpToolbar(); };
 
 const sheet = $('sheet');
+// How to add the page to the Home Screen in the browser it's open in. All iPhone
+// browsers use Safari's engine, so the app itself works the same in each.
+function homeScreenSteps() {
+  const ua = navigator.userAgent;
+  if (/Android/i.test(ua)) return 'open the browser menu <b>⋮</b> and tap <b>Add to Home screen</b>';
+  if (/CriOS/.test(ua)) return 'tap <b>Share</b> in the address bar, then <b>Add to Home Screen</b>';
+  if (/FxiOS|EdgiOS/.test(ua)) return 'open the menu, tap <b>Share</b>, then <b>Add to Home Screen</b>';
+  return 'tap <b>Share</b>, then <b>Add to Home Screen</b>';
+}
 $('btnSettings').onclick = () => {
   $('sens').value = cfg.sens; $('scroll').value = cfg.scroll; $('showStats').checked = cfg.stats;
-  $('a2hs').hidden = !!navigator.standalone || matchMedia('(display-mode: standalone)').matches;
+  const a2 = $('a2hs');
+  a2.hidden = !!navigator.standalone || matchMedia('(display-mode: standalone)').matches;
+  a2.innerHTML = 'Tip: ' + homeScreenSteps() + ' to open Fingertip full screen, like an app.';
   sheet.hidden = false;
 };
 $('sens').oninput = (e) => { cfg.sens = +e.target.value; store.set('sens', cfg.sens); };
 $('scroll').oninput = (e) => { cfg.scroll = +e.target.value; store.set('scroll', cfg.scroll); };
 $('showStats').onchange = (e) => { cfg.stats = e.target.checked; store.set('stats', cfg.stats); statsEl.hidden = !cfg.stats; };
-$('btnReconnect').onclick = () => { sheet.hidden = true; retry = 0; connect(); };
-$('btnClose').onclick = () => (sheet.hidden = true);
-sheet.addEventListener('click', (e) => { if (e.target === sheet) sheet.hidden = true; });
+$('btnReconnect').onclick = () => { sheet.hidden = true; retry = 0; connect(); bumpToolbar(); };
+$('btnClose').onclick = () => { sheet.hidden = true; bumpToolbar(); };
+sheet.addEventListener('click', (e) => { if (e.target === sheet) { sheet.hidden = true; bumpToolbar(); } });
 
 setMode(cfg.mode);
 view.layout();
 connect();
+bumpToolbar();

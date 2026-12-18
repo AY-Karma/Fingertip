@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1280" height="600" viewBox="0 0 1280 600" role="img" aria-label="A fingertip touches an iPhone showing a Windows desktop, and the laptop clicks the same spot" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>A fingertip touches an iPhone showing a Windows desktop, and the laptop clicks the same spot</title>
+<defs><symbol id="desk" viewBox="0 0 1600 900">
+  <rect width="1600" height="900" fill="#26313f"/>
+  <!-- editor -->
+  <rect x="90" y="80" width="900" height="620" rx="14" fill="#1b1e24"/>
+  <path d="M90 94a14 14 0 0 1 14-14h872a14 14 0 0 1 14 14v38H90z" fill="#23272e"/>
+  <rect x="900" y="100" width="16" height="12" rx="3" fill="#6b7079"/>
+  <rect x="926" y="100" width="16" height="12" rx="3" fill="#6b7079"/>
+  <rect x="952" y="100" width="16" height="12" rx="3" fill="#6b7079"/>
+  <rect x="90" y="132" width="190" height="568" fill="#181b20"/>
+  <rect x="112" y="160" width="120" height="12" rx="6" fill="#30343c"/><rect x="112" y="194" width="96" height="12" rx="6" fill="#30343c"/><rect x="112" y="228" width="130" height="12" rx="6" fill="#30343c"/><rect x="112" y="262" width="84" height="12" rx="6" fill="#30343c"/><rect x="112" y="296" width="110" height="12" rx="6" fill="#30343c"/><rect x="112" y="330" width="70" height="12" rx="6" fill="#30343c"/><rect x="112" y="364" width="124" height="12" rx="6" fill="#30343c"/><rect x="112" y="398" width="92" height="12" rx="6" fill="#30343c"/>
+  <rect x="320" y="168" width="260" height="14" rx="7" fill="#4a505a"/><rect x="350" y="204" width="380" height="14" rx="7" fill="#3a3f48"/><rect x="350" y="240" width="300" height="14" rx="7" fill="#5b9cff"/><rect x="380" y="276" width="420" height="14" rx="7" fill="#3a3f48"/><rect x="380" y="312" width="220" height="14" rx="7" fill="#4a505a"/><rect x="350" y="348" width="160" height="14" rx="7" fill="#3a3f48"/><rect x="320" y="384" width="90" height="14" rx="7" fill="#4a505a"/><rect x="320" y="420" width="340" height="14" rx="7" fill="#3a3f48"/><rect x="350" y="456" width="280" height="14" rx="7" fill="#3a3f48"/><rect x="350" y="492" width="400" height="14" rx="7" fill="#4a505a"/><rect x="320" y="528" width="120" height="14" rx="7" fill="#3a3f48"/>
+  <!-- browser -->
+  <rect x="760" y="220" width="760" height="540" rx="14" fill="#f2f3f5"/>
+  <path d="M760 234a14 14 0 0 1 14-14h732a14 14 0 0 1 14 14v40H760z" fill="#e1e4e9"/>
+  <rect x="800" y="236" width="520" height="24" rx="12" fill="#ffffff"/>
+  <rect x="800" y="310" width="380" height="30" rx="6" fill="#2b2f36"/>
+  <rect x="800" y="366" width="660" height="12" rx="6" fill="#b9bec7"/><rect x="800" y="394" width="620" height="12" rx="6" fill="#b9bec7"/><rect x="800" y="422" width="680" height="12" rx="6" fill="#b9bec7"/><rect x="800" y="450" width="540" height="12" rx="6" fill="#b9bec7"/>
+  <rect x="800" y="496" width="320" height="200" rx="10" fill="#c9ced6"/>
+  <rect x="1150" y="500" width="320" height="12" rx="6" fill="#b9bec7"/><rect x="1150" y="528" width="290" height="12" rx="6" fill="#b9bec7"/><rect x="1150" y="556" width="330" height="12" rx="6" fill="#b9bec7"/><rect x="1150" y="584" width="250" height="12" rx="6" fill="#b9bec7"/><rect x="1150" y="612" width="300" height="12" rx="6" fill="#b9bec7"/><rect x="1150" y="640" width="210" height="12" rx="6" fill="#b9bec7"/>
+  <!-- taskbar -->
+  <rect y="836" width="1600" height="64" fill="#14171c"/>
+  <rect x="614" y="850" width="36" height="36" rx="9" fill="#3a3f48"/><rect x="670" y="850" width="36" height="36" rx="9" fill="#3a3f48"/><rect x="726" y="850" width="36" height="36" rx="9" fill="#3a3f48"/><rect x="782" y="850" width="36" height="36" rx="9" fill="#5b9cff"/><rect x="838" y="850" width="36" height="36" rx="9" fill="#3a3f48"/><rect x="894" y="850" width="36" height="36" rx="9" fill="#3a3f48"/><rect x="950" y="850" width="36" height="36" rx="9" fill="#3a3f48"/>
+  <text x="1556" y="876" font-size="22" fill="#a3a8b3" text-anchor="end">19:42</text>
+  <!-- pointer -->
+  <path d="M1190 420l0 46 11-11 9 21 9-4-9-20 16 0z" fill="#ffffff" stroke="#14171c" stroke-width="3" stroke-linejoin="round"/>
+</symbol>
+<clipPath id="canvas"><rect width="1280" height="600" rx="20"/></clipPath>
+<filter id="soft" x="-30%" y="-30%" width="160%" height="160%"><feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000" flood-opacity="0.55"/></filter>
+<filter id="lift" x="-10%" y="-10%" width="120%" height="140%"><feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#000" flood-opacity="0.6"/></filter>
+</defs>
+<g clip-path="url(#canvas)">
+<rect width="1280" height="600" fill="#0f1012"/>
+<rect x="70" y="60" width="620" height="365.8" rx="18" fill="#1a1c20" stroke="#3a3d44" stroke-width="2"/>
+<use href="#desk" xlink:href="#desk" x="84" y="74" width="592" height="333.0"/>
+<path d="M34 425.8h692l-14 24H48z" fill="#2a2d33"/>
+<rect x="330.0" y="425.8" width="100" height="6" rx="3" fill="#1a1c20"/>
+<circle cx="524.3" cy="229.4" r="14" fill="none" stroke="#5b9cff" stroke-opacity="0.9" stroke-width="2.5"/><circle cx="524.3" cy="229.4" r="26" fill="none" stroke="#5b9cff" stroke-opacity="0.45" stroke-width="2.5"/>
+<g filter="url(#lift)"><rect x="600" y="262" width="580" height="267" rx="53.400000000000006" fill="#0b0c0e" stroke="#3a3d44" stroke-width="4.0"/>
+<rect x="612.015" y="274.015" width="555.97" height="242.97" rx="41.385000000000005" fill="#000"/>
+<rect x="629.0228999999999" y="354.1951" width="18.222749999999998" height="82.6098" rx="9.111374999999999" fill="#1c1d20"/>
+<use href="#desk" xlink:href="#desk" x="687.3" y="276.0" width="405.5" height="228.1"/></g>
+<circle cx="988.8" cy="382.5" r="30" fill="none" stroke="#5b9cff" stroke-opacity="0.85" stroke-width="3"/><circle cx="988.8" cy="382.5" r="50" fill="none" stroke="#5b9cff" stroke-opacity="0.4" stroke-width="3"/><circle cx="988.8" cy="382.5" r="72" fill="none" stroke="#5b9cff" stroke-opacity="0.18" stroke-width="3"/>
+<path d="M958.8 342.5C868.8 212.5 644.3 169.4 554.3 221.4" fill="none" stroke="#5b9cff" stroke-width="2" stroke-dasharray="2 7" stroke-linecap="round"/>
+<g transform="translate(988.8 388.5) rotate(-16)" filter="url(#soft)">
+  <path d="M-44 4C-44 -50 44 -50 44 4L50 400H-50Z" fill="#d3d6db"/>
+  <path d="M-25 -2C-25 -36 25 -36 25 -2V30C25 38 -25 38 -25 30Z" fill="#eceef1" stroke="#c2c6cd" stroke-width="1.5"/>
+  <path d="M-30 150Q0 160 30 150M-28 164Q0 172 28 164" fill="none" stroke="#b7bbc3" stroke-width="2" stroke-linecap="round"/>
+</g>
+</g>
+</svg>

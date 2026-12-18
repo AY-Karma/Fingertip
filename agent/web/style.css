@@ -69,8 +69,14 @@ button.sep { margin-left: 8px; }
   position: fixed; z-index: 7; top: calc(10px + var(--safe-t)); left: 50%; transform: translateX(-50%);
   background: var(--glass); border: 1px solid var(--line); border-radius: 999px;
   padding: 8px 16px; font-size: 14px; max-width: calc(100vw - 32px); text-align: center;
+  pointer-events: none; /* touches pass through to the screen */
 }
-.chip.warn { border-color: var(--warn); color: var(--warn); }
+.chip.dot {
+  left: auto; transform: none;
+  top: calc(8px + var(--safe-t)); right: calc(8px + var(--safe-r));
+  width: 10px; height: 10px; padding: 0; border: 0;
+  background: var(--warn); box-shadow: 0 0 0 2px rgba(0,0,0,.45);
+}
 
 #stats {
   position: fixed; z-index: 4; left: calc(8px + var(--safe-l)); top: calc(8px + var(--safe-t));
@@ -83,8 +89,18 @@ button.sep { margin-left: 8px; }
   font-size: 16px; /* stops iOS zooming on focus */ border: 0; padding: 0; resize: none;
 }
 
-#sheet { position: fixed; inset: 0; z-index: 10; background: rgba(0,0,0,.45); display: grid; place-items: center; padding: 16px; }
-#sheet[hidden] { display: none; }
+.sheet { position: fixed; inset: 0; z-index: 10; background: rgba(0,0,0,.45); display: grid; place-items: center; padding: 16px; }
+.sheet[hidden] { display: none; }
+#pasteBox {
+  display: block; width: 100%; margin: 4px 0 8px; padding: 10px; border-radius: 10px;
+  border: 1px solid var(--line); background: #0d0e12; color: var(--text);
+  font-family: inherit; font-size: 16px; /* 16px stops iOS zooming on focus */ resize: none;
+  -webkit-user-select: text; user-select: text; touch-action: manipulation;
+}
+#clipbuf { /* off-screen text used to write the iPhone clipboard */
+  position: fixed; left: -9999px; top: 0; white-space: pre-wrap;
+  -webkit-user-select: text; user-select: text;
+}
 .card {
   width: min(440px, 100%); max-height: 100%; overflow: auto;
   background: #17191e; border: 1px solid var(--line); border-radius: 18px; padding: 18px;

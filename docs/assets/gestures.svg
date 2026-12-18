@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1176" height="472" viewBox="0 0 1176 472" role="img" aria-label="Trackpad gestures: drag, tap, hold then drag, two-finger tap, two-finger drag, pinch, three-finger tap, and a tap in Touch mode" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>Trackpad gestures: drag, tap, hold then drag, two-finger tap, two-finger drag, pinch, three-finger tap, and a tap in Touch mode</title>
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+  <path d="M0 0L10 5L0 10z" fill="context-stroke"/>
+</marker>
+<marker id="arrowA" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#5b9cff"/></marker>
+<marker id="arrowS" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#a3a8b3"/></marker></defs>
+<rect width="1176" height="472" rx="20" fill="#0f1012"/>
+<rect x="24" y="24" width="270" height="204" rx="14" fill="#17191e" stroke="rgba(255,255,255,0.08)"/>
+<rect x="40" y="40" width="238" height="112" rx="10" fill="#0f1012"/>
+<circle cx="89.0" cy="106" r="13" fill="rgba(91,156,255,0.18)" stroke="#5b9cff" stroke-width="2"/><path d="M109.0 100C149.0 72 189.0 76 229.0 90" fill="none" stroke="#a3a8b3" stroke-width="2" stroke-linecap="round" marker-end="url(#arrowS)"/>
+<text x="44" y="182" font-size="17" font-weight="500" fill="#f2f3f5">Drag one finger</text>
+<text x="44" y="206" font-size="14.5" fill="#a3a8b3">Move the pointer</text>
+<rect x="310" y="24" width="270" height="204" rx="14" fill="#17191e" stroke="rgba(255,255,255,0.08)"/>
+<rect x="326" y="40" width="238" height="112" rx="10" fill="#0f1012"/>
+<circle cx="445.0" cy="96" r="13" fill="rgba(91,156,255,0.18)" stroke="#5b9cff" stroke-width="2"/><circle cx="445.0" cy="96" r="21" fill="none" stroke="#5b9cff" stroke-opacity="0.4" stroke-width="1.5"/>
+<text x="330" y="182" font-size="17" font-weight="500" fill="#f2f3f5">Tap</text>
+<text x="330" y="206" font-size="14.5" fill="#a3a8b3">Left-click</text>
+<rect x="596" y="24" width="270" height="204" rx="14" fill="#17191e" stroke="rgba(255,255,255,0.08)"/>
+<rect x="612" y="40" width="238" height="112" rx="10" fill="#0f1012"/>
+<circle cx="671.0" cy="96" r="13" fill="rgba(91,156,255,0.18)" stroke="#5b9cff" stroke-width="2"/><circle cx="671.0" cy="96" r="21" fill="none" stroke="#5b9cff" stroke-opacity="0.4" stroke-width="1.5"/><circle cx="671.0" cy="96" r="28" fill="none" stroke="#5b9cff" stroke-opacity="0.25" stroke-width="1.5"/><path d="M707.0 96L801.0 96" fill="none" stroke="#a3a8b3" stroke-width="2" stroke-linecap="round" marker-end="url(#arrowS)"/>
+<text x="616" y="182" font-size="17" font-weight="500" fill="#f2f3f5">Hold, then drag</text>
+<text x="616" y="206" font-size="14.5" fill="#a3a8b3">Move windows, select text</text>
+<rect x="882" y="24" width="270" height="204" rx="14" fill="#17191e" stroke="rgba(255,255,255,0.08)"/>
+<rect x="898" y="40" width="238" height="112" rx="10" fill="#0f1012"/>
+<circle cx="995.0" cy="96" r="13" fill="rgba(91,156,255,0.18)" stroke="#5b9cff" stroke-width="2"/><circle cx="995.0" cy="96" r="21" fill="none" stroke="#5b9cff" stroke-opacity="0.4" stroke-width="1.5"/><circle cx="1039.0" cy="96" r="13" fill="rgba(91,156,255,0.18)" stroke="#5b9cff" stroke-width="2"/><circle cx="1039.0" cy="96" r="21" fill="none" stroke="#5b9cff" stroke-opacity="0.4" stroke-width="1.5"/>
+<text x="902" y="182" font-size="17" font-weight="500" fill="#f2f3f5">Two-finger tap</text>
+<text x="902" y="206" font-size="14.5" fill="#a3a8b3">Right-click</text>
+<rect x="24" y="244" width="270" height="204" rx="14" fill="#17191e" stroke="rgba(255,255,255,0.08)"/>
+<rect x="40" y="260" width="238" height="112" rx="10" fill="#0f1012"/>
+<circle cx="139.0" cy="338" r="13" fill="rgba(91,156,255,0.18)" stroke="#5b9cff" stroke-width="2"/><circle cx="179.0" cy="338" r="13" fill="rgba(91,156,255,0.18)" stroke="#5b9cff" stroke-width="2"/><path d="M139.0 318L139.0 280" fill="none" stroke="#a3a8b3" stroke-width="2" stroke-linecap="round" marker-end="url(#arrowS)"/><path d="M179.0 318L179.0 280" fill="none" stroke="#a3a8b3" stroke-width="2" stroke-linecap="round" marker-end="url(#arrowS)"/>
+<text x="44" y="402" font-size="17" font-weight="500" fill="#f2f3f5">Two-finger drag</text>
+<text x="44" y="426" font-size="14.5" fill="#a3a8b3">Scroll, with momentum</text>
+<rect x="310" y="244" width="270" height="204" rx="14" fill="#17191e" stroke="rgba(255,255,255,0.08)"/>
+<rect x="326" y="260" width="238" height="112" rx="10" fill="#0f1012"/>
+<circle cx="423.0" cy="332" r="13" fill="rgba(91,156,255,0.18)" stroke="#5b9cff" stroke-width="2"/><circle cx="467.0" cy="300" r="13" fill="rgba(91,156,255,0.18)" stroke="#5b9cff" stroke-width="2"/><path d="M405.0 346L371.0 362" fill="none" stroke="#a3a8b3" stroke-width="2" stroke-linecap="round" marker-end="url(#arrowS)"/><path d="M485.0 286L519.0 270" fill="none" stroke="#a3a8b3" stroke-width="2" stroke-linecap="round" marker-end="url(#arrowS)"/>
+<text x="330" y="402" font-size="17" font-weight="500" fill="#f2f3f5">Pinch</text>
+<text x="330" y="426" font-size="14.5" fill="#a3a8b3">Zoom the picture on the phone</text>
+<rect x="596" y="244" width="270" height="204" rx="14" fill="#17191e" stroke="rgba(255,255,255,0.08)"/>
+<rect x="612" y="260" width="238" height="112" rx="10" fill="#0f1012"/>
+<circle cx="691.0" cy="324" r="13" fill="rgba(91,156,255,0.18)" stroke="#5b9cff" stroke-width="2"/><circle cx="691.0" cy="324" r="21" fill="none" stroke="#5b9cff" stroke-opacity="0.4" stroke-width="1.5"/><circle cx="731.0" cy="308" r="13" fill="rgba(91,156,255,0.18)" stroke="#5b9cff" stroke-width="2"/><circle cx="731.0" cy="308" r="21" fill="none" stroke="#5b9cff" stroke-opacity="0.4" stroke-width="1.5"/><circle cx="771.0" cy="324" r="13" fill="rgba(91,156,255,0.18)" stroke="#5b9cff" stroke-width="2"/><circle cx="771.0" cy="324" r="21" fill="none" stroke="#5b9cff" stroke-opacity="0.4" stroke-width="1.5"/>
+<text x="616" y="402" font-size="17" font-weight="500" fill="#f2f3f5">Three-finger tap</text>
+<text x="616" y="426" font-size="14.5" fill="#a3a8b3">Show or hide the keyboard</text>
+<rect x="882" y="244" width="270" height="204" rx="14" fill="#17191e" stroke="rgba(255,255,255,0.08)"/>
+<rect x="898" y="260" width="238" height="112" rx="10" fill="#0f1012"/>
+<circle cx="1017.0" cy="316" r="30" fill="none" stroke="#6b7079" stroke-width="1.5"/><path d="M973.0 316H1001.0M1033.0 316H1061.0M1017.0 272V300M1017.0 332V360" stroke="#6b7079" stroke-width="1.5"/><circle cx="1017.0" cy="316" r="13" fill="rgba(91,156,255,0.18)" stroke="#5b9cff" stroke-width="2"/>
+<text x="902" y="402" font-size="17" font-weight="500" fill="#f2f3f5">Touch mode: tap</text>
+<text x="902" y="426" font-size="14.5" fill="#a3a8b3">Click right where you tap</text>
+</svg>

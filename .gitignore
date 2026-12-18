@@ -1,3 +1,4 @@
 *.exe
 *.h264
 *.flv
+dist/

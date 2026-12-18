@@ -1,20 +1,17 @@
-// Fingertip agent: streams this Windows PC's screen to an iPhone (Safari
+// Fingertip agent: streams this Windows PC's screen to a phone browser (Safari
 // home-screen web app) over WebRTC and applies the phone's touch and keyboard
 // input. The design was validated in docs/phase0-latency-verdict.md.
 package main
 
 import (
-	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
-	"image"
-	"image/color"
-	"image/png"
 	"io/fs"
 	"log"
 	"mime"
@@ -31,15 +28,32 @@ import (
 //go:embed web
 var webFS embed.FS
 
+// webBuild is a fingerprint of the phone app's files. When the agent is
+// restarted with a changed app, the phone sees a new value and reloads itself.
+var webBuild = func() string {
+	h := sha256.New()
+	fs.WalkDir(webFS, "web", func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			b, _ := webFS.ReadFile(p)
+			h.Write([]byte(p))
+			h.Write(b)
+		}
+		return nil
+	})
+	return hex.EncodeToString(h.Sum(nil))[:12]
+}()
+
 var (
 	flagFFmpeg   = flag.String("ffmpeg", "", "path to ffmpeg.exe (default: PATH, then WinGet locations)")
 	flagHTTP     = flag.Int("http", 8080, "HTTP port (page + signaling)")
 	flagUDP      = flag.Int("udp", 8189, "single UDP port for all WebRTC media")
 	flagFPS      = flag.Int("fps", 60, "capture framerate")
 	flagOutput   = flag.Int("output", 0, "monitor to capture (DXGI output index; 0 = primary)")
-	flagBitrate  = flag.String("bitrate", "8M", "NVENC CBR bitrate")
+	flagBitrate  = flag.String("bitrate", "20M", "NVENC CBR bitrate (the maximum when -adaptive is on)")
 	flagBufsize  = flag.String("bufsize", "", "NVENC VBV buffer (default: one frame's worth of -bitrate, which keeps Wi-Fi traffic even)")
 	flagGOP      = flag.Int("gop", 30, "intra-refresh period in frames (picture self-heals this often)")
+	flagEncoder  = flag.String("encoder", "auto", "video encoder: auto, nvenc (NVIDIA), amf (AMD), qsv (Intel) or x264 (CPU)")
+	flagAdaptive = flag.Bool("adaptive", true, "lower the bitrate automatically when the Wi-Fi struggles (-bitrate is the maximum)")
 	flagNewToken = flag.Bool("new-token", false, "forget paired phones and make a new pairing code")
 )
 
@@ -48,6 +62,7 @@ func main() {
 	mime.AddExtensionType(".webmanifest", "application/manifest+json")
 	initDPI()
 	ff := findFFmpeg()
+	pickEncoder(ff)
 	token := loadToken(*flagNewToken)
 	api := newAPI()
 	ips := lanIPs()
@@ -62,10 +77,10 @@ func main() {
 		}
 		static.ServeHTTP(w, r)
 	})
-	mux.HandleFunc("/icon.png", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "image/png")
-		w.Write(iconPNG())
+	mux.HandleFunc("/icon.png", func(w http.ResponseWriter, r *http.Request) { // older Home Screen icons
+		http.Redirect(w, r, "/apple-touch-icon.png", http.StatusMovedPermanently)
 	})
+	mux.HandleFunc("/bye", byeHandler(token))
 	mux.HandleFunc("/offer", func(w http.ResponseWriter, r *http.Request) {
 		k := r.Header.Get("X-Pair-Key")
 		if subtle.ConstantTimeCompare([]byte(k), []byte(token)) != 1 {
@@ -87,8 +102,8 @@ func main() {
 		fmt.Println("  No Wi-Fi address found. Is this PC on Wi-Fi?")
 	} else {
 		u := fmt.Sprintf("http://%s:%d/?k=%s", ips[0].ip, *flagHTTP, token)
-		fmt.Println("  Scan with the iPhone camera, then in Safari:")
-		fmt.Println("  Share > Add to Home Screen.")
+		fmt.Println("  Scan with the phone camera; it opens in your default browser.")
+		fmt.Println("  Then add it to your Home Screen (Settings in the app shows how).")
 		qrterminal.GenerateWithConfig(u, qrterminal.Config{
 			Level: qrterminal.L, Writer: os.Stdout, HalfBlocks: true,
 			BlackChar: qrterminal.BLACK_BLACK, WhiteBlackChar: qrterminal.WHITE_BLACK,
@@ -131,30 +146,6 @@ func loadToken(fresh bool) string {
 		log.Printf("could not save pairing key (%v); phones must re-pair next run", err)
 	}
 	return cfg.Token
-}
-
-// iconPNG draws the home-screen icon: a dark tile with a screen outline.
-func iconPNG() []byte {
-	const n = 180
-	img := image.NewRGBA(image.Rect(0, 0, n, n))
-	bg := color.RGBA{0x14, 0x16, 0x1c, 0xff}
-	fg := color.RGBA{0x5b, 0x9c, 0xff, 0xff}
-	for y := 0; y < n; y++ {
-		for x := 0; x < n; x++ {
-			c := bg
-			inScreen := x >= 34 && x < 146 && y >= 46 && y < 118
-			inside := x >= 44 && x < 136 && y >= 56 && y < 108
-			stand := x >= 80 && x < 100 && y >= 118 && y < 132
-			base := x >= 62 && x < 118 && y >= 132 && y < 140
-			if (inScreen && !inside) || stand || base {
-				c = fg
-			}
-			img.Set(x, y, c)
-		}
-	}
-	var buf bytes.Buffer
-	png.Encode(&buf, img)
-	return buf.Bytes()
 }
 
 type lanIP struct {
