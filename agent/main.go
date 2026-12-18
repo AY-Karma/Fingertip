@@ -38,7 +38,7 @@ var (
 	flagFPS      = flag.Int("fps", 60, "capture framerate")
 	flagOutput   = flag.Int("output", 0, "monitor to capture (DXGI output index; 0 = primary)")
 	flagBitrate  = flag.String("bitrate", "8M", "NVENC CBR bitrate")
-	flagBufsize  = flag.String("bufsize", "140k", "NVENC VBV buffer (~1 frame keeps Wi-Fi traffic even)")
+	flagBufsize  = flag.String("bufsize", "", "NVENC VBV buffer (default: one frame's worth of -bitrate, which keeps Wi-Fi traffic even)")
 	flagGOP      = flag.Int("gop", 30, "intra-refresh period in frames (picture self-heals this often)")
 	flagNewToken = flag.Bool("new-token", false, "forget paired phones and make a new pairing code")
 )

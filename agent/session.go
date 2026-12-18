@@ -270,11 +270,32 @@ func ffmpegArgs() []string {
 		// encoded or sent, so a still desktop costs almost nothing.
 		"-f", "lavfi", "-i", fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=1:dup_frames=0", *flagOutput, *flagFPS),
 		"-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0",
-		"-rc", "cbr", "-b:v", *flagBitrate, "-maxrate", *flagBitrate, "-bufsize", *flagBufsize,
+		"-rc", "cbr", "-b:v", *flagBitrate, "-maxrate", *flagBitrate, "-bufsize", bufsize(),
 		"-bf", "0", "-g", strconv.Itoa(*flagGOP), "-profile:v", "baseline",
 		"-intra-refresh", "1", "-single-slice-intra-refresh", "1",
 		// FLV is length-prefixed, so each frame is forwarded the moment it is complete.
 		"-flush_packets", "1", "-flvflags", "no_duration_filesize", "-f", "flv", "pipe:1"}
+}
+
+// bufsize: -bufsize if given, else one frame's worth of -bitrate (e.g. 8M @ 60 fps = 133k),
+// so every frame is about the same size and Wi-Fi never sees bursts.
+func bufsize() string {
+	if *flagBufsize != "" {
+		return *flagBufsize
+	}
+	s := strings.TrimSpace(*flagBitrate)
+	mult := 1.0
+	switch {
+	case strings.HasSuffix(s, "M"), strings.HasSuffix(s, "m"):
+		mult, s = 1e6, s[:len(s)-1]
+	case strings.HasSuffix(s, "k"), strings.HasSuffix(s, "K"):
+		mult, s = 1e3, s[:len(s)-1]
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || v <= 0 || *flagFPS <= 0 {
+		return "140k"
+	}
+	return strconv.Itoa(int(v*mult/float64(*flagFPS))+1)
 }
 
 func (s *session) runFFmpeg() {
