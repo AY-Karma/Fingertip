@@ -11,4 +11,19 @@
 **Phone test:** 1) laptop: open `http://localhost:8080/clock`, press F11. 2) iPhone: scan the QR / open `http://<laptop-ip>:8080/` in Safari (if no video, try `https://<ip>:8443/` and accept the cert warning). 3) wait for "clock offset" to show a value. 4) screenshot several times; latency = green clock - streamed clock; take the median. Note the stats panel (jitterbuf, fps, dropped).
 
 ## Verdict
-_(fill in after the phone test: median latency, jitterbuf, fps, feel of tap-to-click, decision)_
+Run 1 (2026-12-18, iPhone Safari over plain http, 2560x1440 @ 12 Mbit/s CBR, GOP 120):
+
+| Shot | Phone (green) | Streamed | Delay |
+|---|---|---|---|
+| 1 | 34.327 | 34.156 | 171 ms |
+| 2 | 38.248 | 38.081 | 167 ms |
+| 5 | 40.818 | 40.649 | 169 ms |
+| 4 | 42.119 | 41.094 | 1025 ms (frozen) |
+| 3 | 43.288 | 41.140 | 2148 ms (frozen) |
+
+- Safari works over plain http (secure=false) and decodes 1440p H.264. No native app or HTTPS needed.
+- While video flows, the delay is a steady **~170 ms**: jitter buffer ~60–100 ms, decode ~10–16 ms, plus capture, encode and network.
+- The Wi-Fi link is struggling: ~2.5k packets lost, received bitrate 1.5–4 Mbit/s against 12 sent, ICE RTT 10–545 ms, 25–29 freezes.
+- The freezes last until the next keyframe because the host ignores the phone's keyframe requests (PLI).
+
+**Decision:** the Safari approach works but needs tuning before it meets the 80 ms target. Run 2: drop to about 1080p or lower at 4–6 Mbit/s, answer PLI with an IDR, use a shorter GOP or intra-refresh, check the Wi-Fi band (5 GHz), then measure again.
