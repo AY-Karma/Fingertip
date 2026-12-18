@@ -1,4 +1,4 @@
-module phase0
+module fingertip
 
 go 1.27.5
 

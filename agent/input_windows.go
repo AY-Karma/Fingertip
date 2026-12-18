@@ -1,0 +1,382 @@
+package main
+
+import (
+	"log"
+	"os"
+	"sync"
+	"unicode/utf16"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+)
+
+var (
+	user32                 = windows.NewLazySystemDLL("user32.dll")
+	procSendInput          = user32.NewProc("SendInput")
+	procGetCursorPos       = user32.NewProc("GetCursorPos")
+	procGetSystemMetrics   = user32.NewProc("GetSystemMetrics")
+	procMapVirtualKeyW     = user32.NewProc("MapVirtualKeyW")
+	procVkKeyScanW         = user32.NewProc("VkKeyScanW")
+	procSetDpiAwarenessCtx = user32.NewProc("SetProcessDpiAwarenessContext")
+)
+
+// INPUT structs, laid out for 64-bit Windows (40 bytes each).
+type mouseInput struct {
+	typ       uint32
+	_         uint32
+	dx, dy    int32
+	mouseData uint32
+	flags     uint32
+	time      uint32
+	extra     uintptr
+}
+
+type keyInput struct {
+	typ   uint32
+	_     uint32
+	vk    uint16
+	scan  uint16
+	flags uint32
+	time  uint32
+	_     uint32
+	extra uintptr
+	_     [8]byte
+}
+
+const (
+	inputMouse    = 0
+	inputKeyboard = 1
+
+	mMove       = 0x0001
+	mLeftDown   = 0x0002
+	mLeftUp     = 0x0004
+	mRightDown  = 0x0008
+	mRightUp    = 0x0010
+	mMiddleDown = 0x0020
+	mMiddleUp   = 0x0040
+	mWheel      = 0x0800
+	mHWheel     = 0x1000
+	mVirtualDsk = 0x4000
+	mAbsolute   = 0x8000
+
+	kExtended = 0x0001
+	kUp       = 0x0002
+	kUnicode  = 0x0004
+
+	vkShift   = 0x10
+	vkControl = 0x11
+	vkMenu    = 0x12
+	vkReturn  = 0x0D
+
+	smCXScreen        = 0
+	smCYScreen        = 1
+	smXVirtualScreen  = 76
+	smYVirtualScreen  = 77
+	smCXVirtualScreen = 78
+	smCYVirtualScreen = 79
+)
+
+// initDPI makes coordinates physical pixels, matching the captured video.
+func initDPI() {
+	if procSetDpiAwarenessCtx.Find() == nil {
+		procSetDpiAwarenessCtx.Call(^uintptr(3)) // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 (-4)
+	}
+}
+
+func metric(i uintptr) int32 {
+	r, _, _ := procGetSystemMetrics.Call(i)
+	return int32(r)
+}
+
+func sendMouse(in ...mouseInput) {
+	for i := range in {
+		in[i].typ = inputMouse
+	}
+	n, _, err := procSendInput.Call(uintptr(len(in)), uintptr(unsafe.Pointer(&in[0])), unsafe.Sizeof(in[0]))
+	if int(n) != len(in) {
+		log.Printf("SendInput (mouse) %d/%d: %v (blocked by an admin window or the lock screen?)", n, len(in), err)
+	}
+}
+
+func sendKeys(in []keyInput) {
+	if len(in) == 0 {
+		return
+	}
+	for i := range in {
+		in[i].typ = inputKeyboard
+	}
+	n, _, err := procSendInput.Call(uintptr(len(in)), uintptr(unsafe.Pointer(&in[0])), unsafe.Sizeof(in[0]))
+	if int(n) != len(in) {
+		log.Printf("SendInput (keys) %d/%d: %v (blocked by an admin window or the lock screen?)", n, len(in), err)
+	}
+}
+
+// moveTo puts the cursor at physical pixel (px, py) on the virtual desktop.
+func moveTo(px, py int32) {
+	vx, vy := metric(smXVirtualScreen), metric(smYVirtualScreen)
+	vw, vh := metric(smCXVirtualScreen), metric(smCYVirtualScreen)
+	if vw < 2 || vh < 2 {
+		return
+	}
+	px = clamp32(px, vx, vx+vw-1)
+	py = clamp32(py, vy, vy+vh-1)
+	ax := (int64(px-vx)*65535 + int64(vw-1)/2) / int64(vw-1)
+	ay := (int64(py-vy)*65535 + int64(vh-1)/2) / int64(vh-1)
+	sendMouse(mouseInput{dx: int32(ax), dy: int32(ay), flags: mMove | mAbsolute | mVirtualDsk})
+}
+
+func moveRelative(dx, dy int32) {
+	var p struct{ X, Y int32 }
+	if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&p))); r == 0 {
+		return
+	}
+	moveTo(p.X+dx, p.Y+dy)
+}
+
+// moveAbsolute: (x, y) in 0..1 over the captured (primary) monitor.
+func moveAbsolute(x, y float64) {
+	w, h := metric(smCXScreen), metric(smCYScreen)
+	moveTo(int32(clampF(x)*float64(w-1)+0.5), int32(clampF(y)*float64(h-1)+0.5))
+}
+
+// cursorNorm: cursor position in 0..1 over the captured monitor.
+func cursorNorm() (float64, float64, bool) {
+	var p struct{ X, Y int32 }
+	if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&p))); r == 0 {
+		return 0, 0, false
+	}
+	w, h := metric(smCXScreen), metric(smCYScreen)
+	if w < 2 || h < 2 {
+		return 0, 0, false
+	}
+	return float64(p.X) / float64(w-1), float64(p.Y) / float64(h-1), true
+}
+
+func wheel(dx, dy int32) {
+	var in []mouseInput
+	if dy != 0 {
+		in = append(in, mouseInput{mouseData: uint32(dy), flags: mWheel})
+	}
+	if dx != 0 {
+		in = append(in, mouseInput{mouseData: uint32(dx), flags: mHWheel})
+	}
+	if len(in) > 0 {
+		sendMouse(in...)
+	}
+}
+
+func isExtended(vk uint16) bool {
+	switch vk {
+	case 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, // PgUp PgDn End Home arrows
+		0x2D, 0x2E, // Ins Del
+		0x5B, 0x5C, 0x5D, // Win keys, Apps
+		0xA3, 0xA5: // right Ctrl, right Alt
+		return true
+	}
+	return false
+}
+
+func keyEvent(vk uint16, down bool) keyInput {
+	scan, _, _ := procMapVirtualKeyW.Call(uintptr(vk), 0)
+	var f uint32
+	if isExtended(vk) {
+		f |= kExtended
+	}
+	if !down {
+		f |= kUp
+	}
+	return keyInput{vk: vk, scan: uint16(scan), flags: f}
+}
+
+// typeText types arbitrary Unicode text, as if pasted key by key.
+func typeText(s string) {
+	var in []keyInput
+	for _, r := range s {
+		if r == '\n' || r == '\r' {
+			in = append(in, keyEvent(vkReturn, true), keyEvent(vkReturn, false))
+			continue
+		}
+		for _, u := range utf16.Encode([]rune{r}) {
+			in = append(in, keyInput{scan: u, flags: kUnicode}, keyInput{scan: u, flags: kUnicode | kUp})
+		}
+	}
+	sendKeys(in)
+}
+
+// inputState remembers what the phone is holding down, so a dropped
+// connection never leaves a stuck key or button on the PC.
+type inputState struct {
+	mu      sync.Mutex
+	buttons map[string]bool
+	keys    map[uint16]bool
+}
+
+func (st *inputState) button(b string, down bool) {
+	var f uint32
+	switch b {
+	case "l":
+		f = pick(down, mLeftDown, mLeftUp)
+	case "r":
+		f = pick(down, mRightDown, mRightUp)
+	case "m":
+		f = pick(down, mMiddleDown, mMiddleUp)
+	default:
+		return
+	}
+	st.mu.Lock()
+	if st.buttons == nil {
+		st.buttons = map[string]bool{}
+	}
+	if down {
+		st.buttons[b] = true
+	} else {
+		delete(st.buttons, b)
+	}
+	st.mu.Unlock()
+	sendMouse(mouseInput{flags: f})
+}
+
+func (st *inputState) key(vk uint16, down bool) {
+	if vk == 0 {
+		return
+	}
+	st.mu.Lock()
+	if st.keys == nil {
+		st.keys = map[uint16]bool{}
+	}
+	if down {
+		st.keys[vk] = true
+	} else {
+		delete(st.keys, vk)
+	}
+	st.mu.Unlock()
+	sendKeys([]keyInput{keyEvent(vk, down)})
+}
+
+// combo presses mods, then the key (or the key that types character ch),
+// then releases everything in reverse order: e.g. Ctrl+C, Win+D, Alt+Tab.
+func (st *inputState) combo(mods []uint16, vk uint16, ch string) {
+	all := append([]uint16{}, mods...)
+	if ch != "" && vk == 0 {
+		r := []rune(ch)[0]
+		u := utf16.Encode([]rune{r})
+		res, _, _ := procVkKeyScanW.Call(uintptr(u[0]))
+		if int16(res) == -1 {
+			log.Printf("no key for %q on this keyboard layout", ch)
+			return
+		}
+		vk = uint16(res & 0xff)
+		shift := (res >> 8) & 0xff
+		if shift&1 != 0 && !contains(all, vkShift) {
+			all = append(all, vkShift)
+		}
+		if shift&2 != 0 && !contains(all, vkControl) {
+			all = append(all, vkControl)
+		}
+		if shift&4 != 0 && !contains(all, vkMenu) {
+			all = append(all, vkMenu)
+		}
+	}
+	if vk == 0 {
+		return
+	}
+	var in []keyInput
+	for _, m := range all {
+		in = append(in, keyEvent(m, true))
+	}
+	in = append(in, keyEvent(vk, true), keyEvent(vk, false))
+	for i := len(all) - 1; i >= 0; i-- {
+		in = append(in, keyEvent(all[i], false))
+	}
+	sendKeys(in)
+}
+
+func (st *inputState) releaseAll() {
+	st.mu.Lock()
+	btns, keys := st.buttons, st.keys
+	st.buttons, st.keys = nil, nil
+	st.mu.Unlock()
+	for b := range btns {
+		switch b {
+		case "l":
+			sendMouse(mouseInput{flags: mLeftUp})
+		case "r":
+			sendMouse(mouseInput{flags: mRightUp})
+		case "m":
+			sendMouse(mouseInput{flags: mMiddleUp})
+		}
+	}
+	var in []keyInput
+	for vk := range keys {
+		in = append(in, keyEvent(vk, false))
+	}
+	sendKeys(in)
+}
+
+func pick(c bool, a, b uint32) uint32 {
+	if c {
+		return a
+	}
+	return b
+}
+
+func contains(s []uint16, v uint16) bool {
+	for _, x := range s {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func clamp32(v, lo, hi int32) int32 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func clampF(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+// ---------- process job: ffmpeg dies when the agent dies ----------
+
+var job windows.Handle
+
+func init() {
+	h, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return
+	}
+	info := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(h, windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info))); err != nil {
+		return
+	}
+	job = h
+}
+
+func attachToJob(p *os.Process) {
+	if job == 0 {
+		return
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(p.Pid))
+	if err != nil {
+		return
+	}
+	defer windows.CloseHandle(h)
+	if err := windows.AssignProcessToJobObject(job, h); err != nil {
+		log.Printf("job assign: %v", err)
+	}
+}

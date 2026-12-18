@@ -1,0 +1,100 @@
+:root {
+  --bg: #000;
+  --glass: rgba(28, 30, 36, 0.82);
+  --glass-hi: rgba(60, 64, 74, 0.9);
+  --line: rgba(255, 255, 255, 0.12);
+  --text: #f2f3f5;
+  --muted: #a3a8b3;
+  --accent: #5b9cff;
+  --warn: #ffb020;
+  --safe-b: env(safe-area-inset-bottom, 0px);
+  --safe-l: env(safe-area-inset-left, 0px);
+  --safe-r: env(safe-area-inset-right, 0px);
+  --safe-t: env(safe-area-inset-top, 0px);
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body {
+  margin: 0; height: 100%; background: var(--bg); color: var(--text);
+  font: 15px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  overflow: hidden; position: fixed; inset: 0;
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+  touch-action: none; overscroll-behavior: none;
+}
+#video {
+  position: absolute; left: 0; top: 0; transform-origin: 0 0;
+  background: #000; pointer-events: none;
+}
+#surface { position: absolute; inset: 0; touch-action: none; z-index: 1; }
+
+.bar {
+  position: fixed; z-index: 5; display: flex; gap: 6px; align-items: center;
+  background: var(--glass); border: 1px solid var(--line); border-radius: 16px;
+  -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+  padding: 6px;
+}
+#toolbar {
+  left: 50%; transform: translateX(-50%);
+  bottom: calc(10px + var(--safe-b));
+  max-width: calc(100vw - 24px - var(--safe-l) - var(--safe-r));
+  overflow-x: auto; scrollbar-width: none;
+}
+#toolbar.hidden { display: none; }
+#keys {
+  left: calc(8px + var(--safe-l)); right: calc(8px + var(--safe-r));
+  bottom: calc(64px + var(--safe-b));
+  overflow-x: auto; scrollbar-width: none; flex-wrap: nowrap;
+}
+#keys.above-kbd { bottom: 6px; }
+.bar::-webkit-scrollbar { display: none; }
+
+button {
+  font: inherit; color: var(--text); background: transparent; border: 0;
+  border-radius: 11px; padding: 9px 13px; min-height: 40px; white-space: nowrap;
+  touch-action: manipulation;
+}
+button:active { background: var(--glass-hi); }
+button.on, button.armed { background: var(--accent); color: #fff; }
+button.sep { margin-left: 8px; }
+.seg { display: flex; background: rgba(0,0,0,.35); border-radius: 12px; padding: 2px; }
+.seg button { min-height: 36px; padding: 7px 12px; }
+
+#handle {
+  position: fixed; z-index: 6; right: calc(10px + var(--safe-r)); bottom: calc(14px + var(--safe-b));
+  background: var(--glass); border: 1px solid var(--line); color: var(--muted);
+  min-height: 36px; padding: 4px 10px; border-radius: 12px; font-size: 13px; letter-spacing: 1px;
+}
+
+.chip {
+  position: fixed; z-index: 7; top: calc(10px + var(--safe-t)); left: 50%; transform: translateX(-50%);
+  background: var(--glass); border: 1px solid var(--line); border-radius: 999px;
+  padding: 8px 16px; font-size: 14px; max-width: calc(100vw - 32px); text-align: center;
+}
+.chip.warn { border-color: var(--warn); color: var(--warn); }
+
+#stats {
+  position: fixed; z-index: 4; left: calc(8px + var(--safe-l)); top: calc(8px + var(--safe-t));
+  margin: 0; padding: 6px 8px; border-radius: 8px; background: rgba(0,0,0,.65);
+  font: 11px/1.35 ui-monospace, Menlo, monospace; color: #cfd3da; pointer-events: none;
+}
+
+#kbd {
+  position: fixed; left: 0; bottom: 0; width: 1px; height: 1px; opacity: 0;
+  font-size: 16px; /* stops iOS zooming on focus */ border: 0; padding: 0; resize: none;
+}
+
+#sheet { position: fixed; inset: 0; z-index: 10; background: rgba(0,0,0,.45); display: grid; place-items: center; padding: 16px; }
+#sheet[hidden] { display: none; }
+.card {
+  width: min(440px, 100%); max-height: 100%; overflow: auto;
+  background: #17191e; border: 1px solid var(--line); border-radius: 18px; padding: 18px;
+}
+.card h2 { margin: 0 0 12px; font-size: 18px; }
+.card label { display: block; margin: 12px 0; color: var(--muted); }
+.card label.row { display: flex; gap: 10px; align-items: center; color: var(--text); }
+.card input[type=range] { display: block; width: 100%; margin-top: 6px; accent-color: var(--accent); }
+.card input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--accent); }
+.help { color: var(--muted); font-size: 13px; line-height: 1.5; margin: 12px 0; }
+.help b { color: var(--text); font-weight: 600; }
+.row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
+.row button { background: var(--glass-hi); }
+.row button.primary { background: var(--accent); }
