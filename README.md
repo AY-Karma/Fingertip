@@ -25,11 +25,12 @@ The first time it runs, Windows asks about network access for `fingertip.exe`. A
 | | hold, then drag | grab and drag (windows, files, text selection) |
 | | two-finger tap | right-click |
 | | two-finger drag | scroll, with momentum |
-| | pinch | zoom the view (it follows the mouse) |
+| | pinch | zoom the picture on the phone (it follows the mouse) |
 | | three-finger tap | show/hide the keyboard |
 | Touch | tap | click exactly there |
 | | drag | drag from there |
 | | hold | right-click there |
+| Zoom (toggle) | pinch / drag / double-tap | magnify and look around on the phone only. Nothing is sent to the PC. |
 
 **Keys** opens a bar with Esc, Tab, Ctrl, Alt, Shift, Win, the arrow keys, and shortcuts (Copy, Paste, Undo, Start, Switch app, Desktop, Close app). Ctrl, Alt, Shift and Win apply to the next key you press, so Ctrl followed by typing `s` sends Ctrl+S.
 

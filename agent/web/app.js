@@ -198,7 +198,7 @@ const view = {
   // keep the PC cursor in view while zoomed in
   follow(x, y) {
     this.cx = x; this.cy = y;
-    if (this.z <= 1.01 || gesture.pinching) return;
+    if (this.z <= 1.01 || gesture.pinching || zoomMode) return; // in Zoom mode you steer the view yourself
     const W = innerWidth, H = innerHeight;
     const X = this.px + this.z * x * this.cw, Y = this.py + this.z * y * this.ch;
     const mx = W * 0.22, my = H * 0.22;
@@ -244,9 +244,48 @@ function pts(e) { return Array.from(e.touches).map((t) => ({ x: t.clientX, y: t.
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
 
+// ---------- Zoom mode: magnify the picture on the phone only ----------
+// Nothing is sent to the PC: one finger pans, two fingers pinch-zoom (and pan),
+// double-tap toggles between fit and 2.5×.
+let zoomMode = false, zg = null, lastViewTap = { t: 0, x: 0, y: 0 };
+function setZoomMode(on) {
+  zoomMode = on;
+  $('btnZoom').classList.toggle('on', on);
+  flash(on ? 'Zoom mode: pinch, drag to look around. Your PC is not touched.' : 'Zoom mode off: touches control the PC again');
+}
+function zoomTouch(type, e) {
+  const p = pts(e), t = performance.now();
+  if (type === 'start') {
+    if (p.length >= 2) {
+      const m = mid(p[0], p[1]);
+      zg = { two: true, d0: dist(p[0], p[1]), m0: m, z0: view.z, px0: view.px, py0: view.py };
+    } else if (!zg || !zg.two) zg = { two: false, lx: p[0].x, ly: p[0].y, x0: p[0].x, y0: p[0].y, t0: t, moved: false };
+  } else if (type === 'move' && zg) {
+    if (zg.two && p.length >= 2) {
+      const m = mid(p[0], p[1]);
+      view.pinch(zg.z0, zg.px0, zg.py0, zg.m0.x, zg.m0.y, m.x, m.y, dist(p[0], p[1]) / zg.d0);
+    } else if (!zg.two && p.length === 1) {
+      view.px += p[0].x - zg.lx; view.py += p[0].y - zg.ly;
+      zg.lx = p[0].x; zg.ly = p[0].y;
+      if (Math.hypot(p[0].x - zg.x0, p[0].y - zg.y0) > TAP_SLOP) zg.moved = true;
+      view.clamp(); view.apply();
+    }
+  } else if (type === 'end' && e.touches.length === 0 && zg) {
+    if (!zg.two && !zg.moved && t - zg.t0 < TAP_MS) { // double-tap: zoom in there, or back to fit
+      if (t - lastViewTap.t < 320 && Math.hypot(zg.x0 - lastViewTap.x, zg.y0 - lastViewTap.y) < 40) {
+        if (view.z > 1.05) view.reset();
+        else view.pinch(view.z, view.px, view.py, zg.x0, zg.y0, zg.x0, zg.y0, 2.5 / view.z);
+        lastViewTap = { t: 0, x: 0, y: 0 };
+      } else lastViewTap = { t, x: zg.x0, y: zg.y0 };
+    }
+    zg = null;
+  }
+}
+
 surface.addEventListener('touchstart', (e) => {
   e.preventDefault();
   cancelAnimationFrame(momentum); momentum = 0;
+  if (zoomMode) return zoomTouch('start', e);
   const p = pts(e), t = performance.now();
   if (p.length === 1 && !gesture.kind) {
     gesture.kind = 'one';
@@ -271,6 +310,7 @@ surface.addEventListener('touchstart', (e) => {
 
 surface.addEventListener('touchmove', (e) => {
   e.preventDefault();
+  if (zoomMode) return zoomTouch('move', e);
   const p = pts(e), t = performance.now();
   if (gesture.kind === 'one' && p.length === 1) {
     const dx = p[0].x - g.lx, dy = p[0].y - g.ly, dt = Math.max(1, t - g.lt);
@@ -287,9 +327,10 @@ surface.addEventListener('touchmove', (e) => {
     }
   } else if (gesture.kind === 'two' && p.length === 2) {
     const m = mid(p[0], p[1]), d = dist(p[0], p[1]);
-    if (!g.mode) {
-      if (Math.abs(d - g.d0) > 28) g.mode = 'pinch';
-      else if (Math.hypot(m.x - g.m0.x, m.y - g.m0.y) > 10) g.mode = 'scroll';
+    if (!g.mode) { // fingers spreading/closing = zoom the phone view; moving together = scroll the PC
+      const spread = Math.abs(d - g.d0), travel = Math.hypot(m.x - g.m0.x, m.y - g.m0.y);
+      if (spread > 16 && spread > travel * 0.8) g.mode = 'pinch';
+      else if (travel > 14 && spread < travel * 0.5) g.mode = 'scroll';
     }
     if (g.mode) g.moved = true;
     if (g.mode === 'pinch') {
@@ -307,6 +348,7 @@ surface.addEventListener('touchmove', (e) => {
 
 function onEnd(e) {
   e.preventDefault();
+  if (zoomMode) return zoomTouch('end', e);
   const t = performance.now();
   if (e.touches.length > 0) return; // wait until every finger is up
   const kind = gesture.kind;
@@ -447,6 +489,7 @@ $('btnKbd').addEventListener('pointerdown', (e) => { if (kbdOpen) e.preventDefau
 $('btnKbd').onclick = toggleKeyboard;
 $('btnKeys').onclick = () => showKeys($('keys').hidden);
 $('btnFit').onclick = () => view.reset();
+$('btnZoom').onclick = () => setZoomMode(!zoomMode);
 $('handle').onclick = () => $('toolbar').classList.toggle('hidden');
 
 const sheet = $('sheet');
