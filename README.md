@@ -31,7 +31,7 @@ The first time it runs, Windows asks about network access for `fingertip.exe`. A
 | | drag | drag from there |
 | | hold | right-click there |
 
-**Keys** opens a bar with Esc, Tab, Ctrl, Alt, Shift, Win, the arrow keys, Del/Home/End, and shortcuts (Copy, Paste, Undo, Start, Switch app, Desktop, Close app). Ctrl, Alt, Shift and Win apply to the next key you press, so Ctrl followed by typing `s` sends Ctrl+S.
+**Keys** opens a bar with Esc, Tab, Ctrl, Alt, Shift, Win, the arrow keys, and shortcuts (Copy, Paste, Undo, Start, Switch app, Desktop, Close app). Ctrl, Alt, Shift and Win apply to the next key you press, so Ctrl followed by typing `s` sends Ctrl+S.
 
 ## How it works
 

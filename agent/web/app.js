@@ -411,7 +411,6 @@ const KEY_BAR = [
   ['Esc', () => pressKey(VK.Esc)], ['Tab', () => pressKey(VK.Tab)],
   ['Ctrl', 'mod'], ['Alt', 'mod'], ['Shift', 'mod'], ['Win', 'mod'],
   ['←', () => pressKey(VK.Left)], ['↑', () => pressKey(VK.Up)], ['↓', () => pressKey(VK.Down)], ['→', () => pressKey(VK.Right)],
-  ['Del', () => pressKey(VK.Del)], ['Home', () => pressKey(VK.Home)], ['End', () => pressKey(VK.End)],
   ['Copy', () => send({ t: 'combo', mods: [VK.Ctrl], s: 'c' }), true],
   ['Paste', () => send({ t: 'combo', mods: [VK.Ctrl], s: 'v' })],
   ['Undo', () => send({ t: 'combo', mods: [VK.Ctrl], s: 'z' })],
