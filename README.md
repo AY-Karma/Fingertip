@@ -47,6 +47,20 @@ PC (agent/, Go)                                  iPhone (agent/web/, Safari)
 - **Pairing:** a random key kept in `%APPDATA%\Fingertip\config.json`, required on every connection. Run with `-new-token` to unpair all phones.
 - **Phase 0 measurements** that settled this design are in [docs/phase0-latency-verdict.md](docs/phase0-latency-verdict.md). The prototype itself is on the `prototype/phase0-latency` branch.
 
+## Load on the PC
+
+Measured on an RTX 3060 laptop (16 threads) at 1440p:
+
+| | No phone connected | Streaming |
+|---|---|---|
+| CPU | 0% | ~0.6% of the machine |
+| RAM | ~24 MB | ~150 MB |
+| GPU | none | NVENC (a separate encoder chip, not the 3D cores) ~10–20% busy, +~250 MB VRAM |
+| Network | none | 0–8 Mbit/s on Wi-Fi only; nothing goes to the internet |
+| Disk | none | none |
+
+A still screen sends no frames at all (`dup_frames=0`), and streaming stops while the phone is locked or the app is in the background.
+
 ## Limits (for now)
 
 - **Admin prompts (UAC) and the lock screen can't be controlled.** Windows blocks simulated input there. Running the agent as a service is planned for a later phase.

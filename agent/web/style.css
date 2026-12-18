@@ -1,6 +1,6 @@
 :root {
   --bg: #000;
-  --glass: rgba(28, 30, 36, 0.82);
+  --glass: rgba(28, 30, 36, 0.62);
   --glass-hi: rgba(60, 64, 74, 0.9);
   --line: rgba(255, 255, 255, 0.12);
   --text: #f2f3f5;
@@ -30,18 +30,18 @@ html, body {
   position: fixed; z-index: 5; display: flex; gap: 6px; align-items: center;
   background: var(--glass); border: 1px solid var(--line); border-radius: 16px;
   -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
-  padding: 6px;
+  padding: 3px; gap: 2px; border-radius: 12px;
 }
 #toolbar {
   left: 50%; transform: translateX(-50%);
-  bottom: calc(10px + var(--safe-b));
+  bottom: calc(6px + var(--safe-b));
   max-width: calc(100vw - 24px - var(--safe-l) - var(--safe-r));
   overflow-x: auto; scrollbar-width: none;
 }
 #toolbar.hidden { display: none; }
 #keys {
   left: calc(8px + var(--safe-l)); right: calc(8px + var(--safe-r));
-  bottom: calc(64px + var(--safe-b));
+  bottom: calc(44px + var(--safe-b));
   overflow-x: auto; scrollbar-width: none; flex-wrap: nowrap;
 }
 #keys.above-kbd { bottom: 6px; }
@@ -49,19 +49,20 @@ html, body {
 
 button {
   font: inherit; color: var(--text); background: transparent; border: 0;
-  border-radius: 11px; padding: 9px 13px; min-height: 40px; white-space: nowrap;
+  border-radius: 9px; padding: 4px 10px; min-height: 30px; white-space: nowrap;
   touch-action: manipulation;
 }
 button:active { background: var(--glass-hi); }
 button.on, button.armed { background: var(--accent); color: #fff; }
 button.sep { margin-left: 8px; }
-.seg { display: flex; background: rgba(0,0,0,.35); border-radius: 12px; padding: 2px; }
-.seg button { min-height: 36px; padding: 7px 12px; }
+.bar button { font-size: 13px; }
+.seg { display: flex; background: rgba(0,0,0,.35); border-radius: 10px; padding: 2px; }
+.seg button { min-height: 26px; padding: 3px 9px; }
 
 #handle {
-  position: fixed; z-index: 6; right: calc(10px + var(--safe-r)); bottom: calc(14px + var(--safe-b));
+  position: fixed; z-index: 6; right: calc(8px + var(--safe-r)); bottom: calc(8px + var(--safe-b));
   background: var(--glass); border: 1px solid var(--line); color: var(--muted);
-  min-height: 36px; padding: 4px 10px; border-radius: 12px; font-size: 13px; letter-spacing: 1px;
+  min-height: 26px; padding: 2px 8px; border-radius: 9px; font-size: 11px; letter-spacing: 1px;
 }
 
 .chip {

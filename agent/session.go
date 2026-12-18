@@ -266,7 +266,9 @@ func (s *session) close(why string) {
 func ffmpegArgs() []string {
 	return []string{"-hide_banner", "-loglevel", "warning",
 		"-fflags", "nobuffer", "-probesize", "32", "-analyzeduration", "0",
-		"-f", "lavfi", "-i", fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=1", *flagOutput, *flagFPS),
+		// dup_frames=0: when nothing on screen changes, no frames are captured,
+		// encoded or sent, so a still desktop costs almost nothing.
+		"-f", "lavfi", "-i", fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=1:dup_frames=0", *flagOutput, *flagFPS),
 		"-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0",
 		"-rc", "cbr", "-b:v", *flagBitrate, "-maxrate", *flagBitrate, "-bufsize", *flagBufsize,
 		"-bf", "0", "-g", strconv.Itoa(*flagGOP), "-profile:v", "baseline",
