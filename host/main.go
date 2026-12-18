@@ -45,9 +45,10 @@ var (
 	flagUDP     = flag.Int("udp", 8189, "single UDP port for all WebRTC media (ICE mux)")
 	flagFPS     = flag.Int("fps", 60, "capture framerate")
 	flagOutput  = flag.Int("output", 0, "ddagrab output_idx (monitor)")
-	flagBitrate = flag.String("bitrate", "12M", "NVENC CBR bitrate")
-	flagBufsize = flag.String("bufsize", "1M", "NVENC VBV buffer (smaller = smaller IDR spikes, lower quality)")
-	flagGOP     = flag.Int("gop", 120, "keyframe interval in frames")
+	flagBitrate = flag.String("bitrate", "8M", "NVENC CBR bitrate")
+	flagBufsize = flag.String("bufsize", "140k", "NVENC VBV buffer (~1 frame: even packet flow over Wi-Fi, no bursts)")
+	flagGOP     = flag.Int("gop", 30, "keyframe interval in frames (with -intrarefresh: the refresh period)")
+	flagIR      = flag.Bool("intrarefresh", true, "periodic intra refresh: picture self-heals every -gop frames without big keyframe bursts")
 	flagFraming = flag.String("framing", "flv", "ffmpeg->host framing: flv (exact frame boundaries) or annexb (h264reader; adds ~1 frame of delay)")
 	flagHWDL    = flag.Bool("hwdownload", false, "insert hwdownload,format=bgra before NVENC (fallback if zero-copy d3d11->nvenc fails)")
 )
@@ -301,6 +302,9 @@ func ffmpegArgs() []string {
 	a = append(a, "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0",
 		"-rc", "cbr", "-b:v", *flagBitrate, "-maxrate", *flagBitrate, "-bufsize", *flagBufsize,
 		"-bf", "0", "-g", strconv.Itoa(*flagGOP), "-profile:v", "baseline")
+	if *flagIR {
+		a = append(a, "-intra-refresh", "1", "-single-slice-intra-refresh", "1")
+	}
 	if *flagFraming == "annexb" {
 		a = append(a, "-bsf:v", "dump_extra=freq=keyframe", "-flush_packets", "1", "-f", "h264", "pipe:1")
 	} else {
