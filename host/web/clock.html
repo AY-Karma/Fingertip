@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<!-- PROTOTYPE - show this fullscreen (F11) ON THE LAPTOP. Throwaway. -->
+<html>
+<head>
+<meta charset="utf-8">
+<title>PROTOTYPE phase0 clock</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #fff; overflow: hidden; }
+  #c { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); font: bold 13vw ui-monospace, Consolas, monospace; white-space: nowrap; }
+  #n { position: absolute; bottom: 8px; left: 8px; font: 14px sans-serif; color: #888; }
+</style>
+</head>
+<body>
+<div id="c"></div>
+<div id="n">PROTOTYPE phase0 - laptop clock (UTC, Date.now()). Press F11 for fullscreen. Updated every animation frame.</div>
+<script>
+const c = document.getElementById('c');
+const p = (n, w = 2) => String(n).padStart(w, '0');
+(function tick() {
+  const d = new Date(Date.now());
+  c.textContent = `${p(d.getUTCHours())}:${p(d.getUTCMinutes())}:${p(d.getUTCSeconds())}.${p(d.getUTCMilliseconds(), 3)}`;
+  requestAnimationFrame(tick);
+})();
+</script>
+</body>
+</html>
