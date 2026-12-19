@@ -54,7 +54,7 @@ function renderStatus() {
 // ---------- connection ----------
 let appBuild = null; // the PC's app version this page was loaded with
 let pc = null, dc = null, retry = 0, retryTimer = 0, pingTimer = 0, statsTimer = 0, wakeLock = null, sessionId = '', offerReq = null;
-const S = { rtt: 0, rttMax: 0, rate: null, stuck: 0 };
+const S = { rtt: 0, rttMax: 0, rate: null, stuck: 0, since: 0 };
 
 const isOpen = () => !!dc && dc.readyState === 'open';
 function send(o) { if (isOpen()) dc.send(JSON.stringify(o)); }
@@ -97,19 +97,19 @@ async function connect() {
   myPc.onconnectionstatechange = () => {
     if (myPc !== pc) return;
     const st = myPc.connectionState;
-    if (st === 'connected') { clearTimeout(retryTimer); retry = 0; setStatus(''); keepAwake(); }
+    if (st === 'connected') { clearTimeout(retryTimer); retry = 0; S.since = S.since || now(); setStatus(''); keepAwake(); }
     if (st === 'failed' || st === 'disconnected' || st === 'closed') scheduleRetry();
   };
   try {
     await myPc.setLocalDescription(await myPc.createOffer());
     // The PC is on the same Wi-Fi, so the phone's own local address is all it
-    // needs. Go as soon as one is known instead of waiting for every network
-    // (cellular too) to finish. The PC finds any other address by itself when
-    // the phone's first packet arrives.
+    // needs. Go shortly after the first one is known instead of waiting for every
+    // network (cellular too) to finish. The short wait collects the phone's other
+    // Wi-Fi addresses: without it an iPhone once took 2 s to connect.
     await new Promise((res) => {
       if (myPc.iceGatheringState === 'complete') return res();
       myPc.addEventListener('icegatheringstatechange', () => myPc.iceGatheringState === 'complete' && res());
-      myPc.addEventListener('icecandidate', (e) => e.candidate && res());
+      myPc.addEventListener('icecandidate', (e) => e.candidate && setTimeout(res, 150));
       setTimeout(res, 1500);
     });
     if (myPc !== pc) return; // left, or connecting again, in the meantime
@@ -157,7 +157,7 @@ function teardown(leaving = false) {
   if (offerReq) offerReq.abort();
   if (pc) { const old = pc; pc = null; try { old.close(); } catch {} }
   dc = null;
-  S.rtt = S.rttMax = 0; S.rate = null; S.stuck = 0; prevStats = null;
+  S.rtt = S.rttMax = S.since = 0; S.rate = null; S.stuck = 0; prevStats = null; speeds.length = 0;
 }
 
 const now = () => performance.timeOrigin + performance.now();
@@ -180,6 +180,7 @@ addEventListener('pageshow', comeBack);
 // Once a second the phone tells the PC what it actually received. The PC uses
 // it to lower the bitrate when the Wi-Fi struggles and raise it when it clears.
 let prevStats = null, shownStats = '';
+const speeds = []; // Mbit/s for each of the last 30 seconds, for the stats graph
 function showStatsBox(on) { if (statsEl.hidden === on) statsEl.hidden = !on; }
 async function report() {
   if (!pc || pc.connectionState !== 'connected') { warnText = ''; renderStatus(); showStatsBox(false); return; }
@@ -213,13 +214,35 @@ async function report() {
   renderStatus();
   showStatsBox(cfg.stats);
   if (cfg.stats) {
-    const r = S.rate, text =
-      `${inb.frameWidth}x${inb.frameHeight}  ${fps.toFixed(0)} fps  ${mbps.toFixed(1)} Mbit/s\n` +
-      `buffer ${jb.toFixed(0)} ms  rtt ${rtt.toFixed(0)} ms  loss ${lossPct.toFixed(1)}%\n` +
-      (r ? `quality ${(r.kbps / 1000).toFixed(1)}/${(r.top / 1000).toFixed(0)} Mbit/s @ ${r.fps}\n` : '') +
-      `zoom ${view.z.toFixed(2)}×  mode ${cfg.mode}`;
+    const text = nerdStats(inb, stats.get(inb.codecId), { d, decoded, fps, mbps, jb, rtt, lossPct });
     if (text !== shownStats) statsEl.textContent = shownStats = text;
   }
+}
+
+// nerdStats words the numbers report() already has, like YouTube's "Stats for
+// nerds". It runs only while the panel is on. Browsers leave some numbers out;
+// those are skipped.
+function nerdStats(inb, codec, { d, decoded, fps, mbps, jb, rtt, lossPct }) {
+  const r = S.rate, has = (k) => inb[k] != null, each = (k) => (decoded ? d(k) / decoded : 0);
+  const list = (...a) => a.filter(Boolean).join(' · ');
+  const top = r ? r.top / 1000 : 20, secs = Math.round((now() - S.since) / 1000);
+  speeds.push(mbps);
+  if (speeds.length > 30) speeds.shift();
+  const graph = speeds.map((v) => '▁▂▃▄▅▆▇█'[Math.min(7, Math.floor((v / top) * 8))]).join('');
+  const profile = /profile-level-id=(\w+)/.exec(codec?.sdpFmtpLine || '');
+  const dropped = inb.framesDropped ?? video.getVideoPlaybackQuality?.().droppedVideoFrames;
+  return [
+    ['Resolution', `${inb.frameWidth}x${inb.frameHeight} → ${Math.round(view.cw * view.z * devicePixelRatio)}x${Math.round(view.ch * view.z * devicePixelRatio)} on screen`],
+    ['Frames', decoded ? `${fps.toFixed(0)}${r ? ' of ' + r.fps : ''} fps` : 'screen still, nothing sent'],
+    ['Decoded', list(inb.framesDecoded, dropped != null && dropped + ' dropped', has('freezeCount') && inb.freezeCount + ' gaps')],
+    ['Codec', list(codec ? codec.mimeType.replace('video/', '') : 'H264', profile && profile[1], r && r.enc)],
+    ['Speed', `${mbps.toFixed(1)} Mbit/s` + (r ? `, limit ${(r.kbps / 1000).toFixed(1)} of ${top.toFixed(0)}` : '')],
+    ['Activity', graph],
+    ['Delay', list(`network ${rtt.toFixed(0)}`, `buffer ${jb.toFixed(0)}`, has('totalDecodeTime') && `decode ${(each('totalDecodeTime') * 1000).toFixed(1)}`) + ' ms'],
+    ['Packets', list(`${inb.packetsLost || 0} lost (${lossPct.toFixed(1)}% now)`, has('nackCount') && inb.nackCount + ' resent')],
+    ['Picture', list(has('qpSum') && decoded && `QP ${each('qpSum').toFixed(0)}`, has('keyFramesDecoded') && 'keyframes ' + inb.keyFramesDecoded, inb.pliCount && 'repairs ' + inb.pliCount)],
+    ['Session', list(`${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`, `${(inb.bytesReceived / 1e6).toFixed(1)} MB`, cfg.mode, `zoom ${view.z.toFixed(2)}×`)],
+  ].filter(([, v]) => v).map(([k, v]) => k.padStart(10) + '  ' + v).join('\n');
 }
 
 // ---------- view: fit, zoom and pan ----------
@@ -712,7 +735,7 @@ $('btnSettings').onclick = () => {
 };
 $('sens').oninput = (e) => { cfg.sens = +e.target.value; store.set('sens', cfg.sens); };
 $('scroll').oninput = (e) => { cfg.scroll = +e.target.value; store.set('scroll', cfg.scroll); };
-$('showStats').onchange = (e) => { cfg.stats = e.target.checked; store.set('stats', cfg.stats); statsEl.hidden = !cfg.stats; };
+$('showStats').onchange = (e) => { cfg.stats = e.target.checked; store.set('stats', cfg.stats); if (!cfg.stats) showStatsBox(false); }; // report() shows it
 $('btnReconnect').onclick = () => { sheet.hidden = true; retry = 0; connect(); bumpToolbar(); };
 $('btnClose').onclick = () => { sheet.hidden = true; bumpToolbar(); };
 sheet.addEventListener('click', (e) => { if (e.target === sheet) { sheet.hidden = true; bumpToolbar(); } });

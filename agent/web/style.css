@@ -76,6 +76,14 @@ button.sep { margin-left: 8px; }
   background: var(--glass); border: 1px solid var(--line); color: var(--muted);
   min-height: 26px; padding: 2px 8px; border-radius: 9px; font-size: 11px; letter-spacing: 1px;
 }
+@media (orientation: portrait) { /* the toolbar is as wide as the phone: leave the ••• button its own place */
+  #toolbar {
+    left: calc(8px + var(--safe-l)); right: calc(56px + var(--safe-r));
+    transform: none; max-width: none; justify-content: space-between;
+  }
+  #toolbar button { padding-left: 6px; padding-right: 6px; }
+  #handle { bottom: calc(12px + var(--safe-b)); }
+}
 
 .chip {
   position: fixed; z-index: 7; top: calc(10px + var(--safe-t)); left: 50%; transform: translateX(-50%);
@@ -91,9 +99,11 @@ button.sep { margin-left: 8px; }
 }
 
 #stats {
-  position: fixed; z-index: 4; left: calc(8px + var(--safe-l)); top: calc(8px + var(--safe-t));
+  position: fixed; z-index: 4; left: calc(8px + var(--safe-l)); top: calc(4px + var(--safe-t)); /* right under the iPhone's clock */
+  max-width: calc(100vw - 16px - var(--safe-l) - var(--safe-r)); overflow: hidden;
   margin: 0; padding: 6px 8px; border-radius: 8px; background: rgba(0,0,0,.65);
-  font: 11px/1.35 ui-monospace, Menlo, monospace; color: #cfd3da; pointer-events: none;
+  font: 10.5px/1.45 ui-monospace, Menlo, Consolas, monospace; color: #cfd3da;
+  pointer-events: none; /* touches pass through to the screen */
 }
 
 #kbd {

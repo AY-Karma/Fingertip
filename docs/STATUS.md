@@ -32,7 +32,7 @@ The user's iPhone controls this Windows 11 laptop (Lenovo Legion 82JU, RTX 3060 
   - iOS keyboard via a hidden textarea (beforeinput plus a sentinel fallback).
   - Keys bar: Esc, Tab, sticky Ctrl/Alt/Shift/Win, arrows, Copy, Paste, Undo, Start, Switch app, Desktop, Close app. Del, Home and End were **removed at the user's request**.
   - Compact, semi-transparent toolbar, keys bar and ••• handle. The toolbar auto-hides after 4 s idle (not while Keys, the keyboard or Settings is open); the Keys bar closes on the next screen touch unless the iOS keyboard is open.
-  - Settings: pointer speed, scroll speed, stats overlay.
+  - Settings: pointer speed, scroll speed, and "Stats for nerds" (`nerdStats`): a panel under the iPhone's clock, made once a second from the numbers `report()` collects anyway. Off, it does nothing. On, it cost under 1 ms of work per second in Edge.
   - Auto-reconnect, disconnect while backgrounded, screen wake lock, a "Weak Wi-Fi" warning (a small yellow dot in the top-right corner; touches pass through it and the status chip).
 - **Reliability (Phase 2, `agent/encoder.go`):**
   - FFmpeg can't change bitrate while running. So a new FFmpeg is started next to the live one, and the agent switches on its first frame (the IDR) and kills the old one ("make before break"). The measured gap is ≤ 44 ms, and a new encoder's first frame takes ~0.5 s.
@@ -55,7 +55,7 @@ The user's iPhone controls this Windows 11 laptop (Lenovo Legion 82JU, RTX 3060 
   - While hidden or locked, the phone runs nothing: no connection, pings, stats timer or retries.
   - On `visibilitychange` hidden and on `pagehide`, it sends `{t:'bye'}` on the data channel plus a `sendBeacon('/bye?k=&s=<session>')` fallback. The agent closes only the named session, so a late beacon can't kill a newer one. The `X-Session` header on `/offer` gives the session id.
   - ICE timeouts are 3 s disconnected, 6 s failed, 1 s keepalive, so a vanished phone is dropped sooner.
-  - On `visibilitychange` visible and on `pageshow`, the phone reconnects at once. It sends the offer at its first ICE candidate instead of waiting up to 1.5 s for gathering to finish.
+  - On `visibilitychange` visible and on `pageshow`, the phone reconnects at once. It sends the offer 150 ms after its first ICE candidate instead of waiting up to 1.5 s for gathering to finish.
   - The agent starts FFmpeg when the offer arrives, in parallel with ICE/DTLS. It holds frames in `pending` until Connected, then flushes them. Probe: first frame out 544 ms after the offer (logged per session).
 - **Auto-update of the phone app:** the agent fingerprints the embedded `web/` files (`webBuild`) and sends it as `X-Build` on `/offer`. A page that loaded with a different build reloads itself on reconnect. So after an agent restart the phone needs no manual reload. Pages from before this change still need one manual reload: close the app in the app switcher and reopen it.
 - **Tooling:** `run.ps1` builds and runs. `fingertip.cmd` / `fingerprint.cmd` start it from any folder once the repo is on the user PATH (already done). `agent/cmd/probe` is a fake phone used for smoke tests. It checks pairing 401/200, fps and the control channel. With `-full` it also checks a PLI → keyframe, the switch gap, the step-down and clipboard sync both ways (this overwrites the PC clipboard). The README documents the controls and the measured load.
@@ -71,7 +71,7 @@ The user's iPhone controls this Windows 11 laptop (Lenovo Legion 82JU, RTX 3060 
   - **Frame timestamps** (`writeFrame`, `TestFrameTimes`): each frame was stamped with the gap before the previous one. After a pause the phone held moving frames too long. A model of libwebrtc's timing puts it at about 186 → 24 ms when scrolling after typing; measure it on the iPhone.
   - **Rate control** counts loss over at least 300 packets, so a few lost packets on a nearly still screen no longer lower the quality.
   - **First picture** comes about 40 ms sooner (533 → 494 ms): the encoder starts before the handshake.
-  - **Phone:** the first move in a screen frame goes out at once, pending moves go before a button press, a request to a sleeping PC gives up after 8 s, and the page sends its offer as soon as it knows an address.
+  - **Phone:** the first move in a screen frame goes out at once, pending moves go before a button press, and a request to a sleeping PC gives up after 8 s. **Keep the 150 ms wait before the offer:** without it the iPhone's one test took 2 s to connect (about 40 earlier connections took under 1 s).
   - **Autostart ran below normal priority** (the task scheduler's default, 7), so a busy PC could make the picture stutter. It's 4, normal, now. `run.ps1` also builds next to the running copy, so a failed build doesn't leave the user without one.
   - **Known cost:** frame sizes vary more now, so in constant motion the browser buffers more: 20–26 ms against 12–14 (Edge, simulated 120 Mbit/s). **Next to try on the iPhone:** WebRTC's playout-delay header at 20 ms, which brought it to 11 ms in the same test, with about 1% fewer frames at 1% loss. Not added yet.
 - **Tests must stay on loopback with mDNS off** (`perf_test.go`), or every `go test` makes Windows Firewall ask.

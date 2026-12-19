@@ -548,6 +548,6 @@ func (s *session) sendRate() {
 	if dc == nil || live == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
 		return
 	}
-	b, _ := json.Marshal(map[string]any{"t": "rate", "kbps": live.cfg.kbps, "fps": live.cfg.fps, "top": s.ladder[0].kbps})
+	b, _ := json.Marshal(map[string]any{"t": "rate", "kbps": live.cfg.kbps, "fps": live.cfg.fps, "top": s.ladder[0].kbps, "enc": chosenEncoder})
 	dc.SendText(string(b))
 }

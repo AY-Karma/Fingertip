@@ -258,7 +258,7 @@ Pass these to `run.ps1`, `fingertip` or `Start Fingertip.cmd`.
 | The icon worked before, but not now | Check the PC is on, signed in and not asleep, and that Fingertip is running. If the router gave the PC a new address, scan the QR code again. To avoid that, change the address in the link to your PC's name, such as `http://my-pc.local:8080/?k=...`, before you add it to the Home Screen. |
 | "This phone is not paired" | Scan the QR code again. With autostart on, type `fingertip` to see it. |
 | The phone shows "Tap to start" | The iPhone is in Low Power Mode, which stops video from starting on its own. Tap the button, or turn Low Power Mode off. |
-| Laggy, or the picture freezes | Move the phone and the PC to the 5 GHz network. Turn on **Show connection stats** in Settings to see loss and delay. |
+| Laggy, or the picture freezes | Move the phone and the PC to the 5 GHz network. Turn on **Stats for nerds** in Settings to see speed, loss and delay. |
 | A yellow dot in the corner | The Wi-Fi is weak, or the PC has lowered the quality to keep the picture smooth. It clears when the link improves. |
 | "No video encoder works on this PC" | Update the graphics driver. If it still fails, try `-encoder x264`. |
 | Admin prompts or the lock screen ignore touches | Windows blocks simulated input there. See Limits. |
