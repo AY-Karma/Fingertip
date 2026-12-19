@@ -14,13 +14,13 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
-	"mime"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/mdp/qrterminal/v3"
 )
@@ -49,34 +49,47 @@ var (
 	flagUDP      = flag.Int("udp", 8189, "single UDP port for all WebRTC media")
 	flagFPS      = flag.Int("fps", 60, "capture framerate")
 	flagOutput   = flag.Int("output", 0, "monitor to capture (DXGI output index; 0 = primary)")
-	flagBitrate  = flag.String("bitrate", "20M", "NVENC CBR bitrate (the maximum when -adaptive is on)")
+	flagBitrate  = flag.String("bitrate", "20M", "highest bitrate; a mostly still screen uses far less")
 	flagBufsize  = flag.String("bufsize", "", "NVENC VBV buffer (default: one frame's worth of -bitrate, which keeps Wi-Fi traffic even)")
-	flagGOP      = flag.Int("gop", 30, "intra-refresh period in frames (picture self-heals this often)")
+	flagGOP      = flag.Int("gop", 0, "rolling intra-refresh period in frames (0 = off; costs a lot of data)")
 	flagEncoder  = flag.String("encoder", "auto", "video encoder: auto, nvenc (NVIDIA), amf (AMD), qsv (Intel) or x264 (CPU)")
 	flagAdaptive = flag.Bool("adaptive", true, "lower the bitrate automatically when the Wi-Fi struggles (-bitrate is the maximum)")
+	flagAwake    = flag.Bool("awake", false, "keep the PC from sleeping while it's plugged in or a phone is connected (off: Windows sleeps as usual)")
+	flagBackgrnd = flag.Bool("background", false, "started at sign-in without a window: log to %APPDATA%\\Fingertip\\agent.log")
 	flagNewToken = flag.Bool("new-token", false, "forget paired phones and make a new pairing code")
 )
 
 func main() {
 	flag.Parse()
-	mime.AddExtensionType(".webmanifest", "application/manifest+json")
 	initDPI()
+	if *flagBackgrnd {
+		logToFile()
+	}
+	// Take the port first: a second copy stops here, before it touches the screen.
+	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", *flagHTTP))
+	if err != nil {
+		log.Fatalf("port %d busy (is another copy running?): %v", *flagHTTP, err)
+	}
 	ff := findFFmpeg()
-	pickEncoder(ff)
+	if !ensureEncoder(ff) {
+		if !*flagBackgrnd {
+			log.Fatal("no video encoder works on this PC (not even x264); is the screen captureable? Try updating graphics drivers")
+		}
+		log.Print("can't capture the screen yet; trying again when a phone connects")
+	}
 	token := loadToken(*flagNewToken)
-	api := newAPI()
+	rtc := &rtcAPI{}
+	if _, err := rtc.get(); err != nil {
+		log.Fatal(err)
+	}
+	if *flagAwake {
+		go keepAwake()
+	}
 	ips := lanIPs()
 
 	web, _ := fs.Sub(webFS, "web")
-	static := http.FileServer(http.FS(web))
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-cache")
-		if r.URL.Path == "/clock" {
-			r.URL.Path = "/clock.html"
-		}
-		static.ServeHTTP(w, r)
-	})
+	mux.Handle("/", staticHandler(web, webBuild))
 	mux.HandleFunc("/icon.png", func(w http.ResponseWriter, r *http.Request) { // older Home Screen icons
 		http.Redirect(w, r, "/apple-touch-icon.png", http.StatusMovedPermanently)
 	})
@@ -87,14 +100,11 @@ func main() {
 			http.Error(w, "not paired: scan the QR code shown on the PC", http.StatusUnauthorized)
 			return
 		}
-		handleOffer(w, r, api, ff)
+		handleOffer(w, r, rtc, ff)
 	})
 
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", *flagHTTP))
-	if err != nil {
-		log.Fatalf("port %d busy (is another copy running?): %v", *flagHTTP, err)
-	}
-	go func() { log.Fatal(http.Serve(ln, mux)) }()
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute}
+	go func() { log.Fatal(srv.Serve(&localListener{Listener: ln})) }()
 
 	fmt.Println()
 	fmt.Println("==================== Fingertip ====================")
@@ -122,6 +132,19 @@ func main() {
 	<-sig
 	log.Printf("shutting down")
 	closeCurrent()
+}
+
+// logToFile keeps a small log for the copy that runs without a window.
+func logToFile() {
+	dir := filepath.Join(os.Getenv("APPDATA"), "Fingertip")
+	os.MkdirAll(dir, 0o700)
+	path := filepath.Join(dir, "agent.log")
+	if st, err := os.Stat(path); err == nil && st.Size() > 1<<20 {
+		os.Rename(path, path+".old")
+	}
+	if f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		log.SetOutput(f)
+	}
 }
 
 // loadToken returns the pairing key kept in %APPDATA%\Fingertip\config.json,

@@ -1,6 +1,8 @@
 # Fingertip: build and start the PC agent. Extra args go to the agent, e.g.
 #   .\run.ps1 -bitrate 8M       (default 20M)
 #   .\run.ps1 -new-token        (forget paired phones)
+#   .\run.ps1 autostart on      (always ready: starts hidden at sign-in)
+#   .\run.ps1 autostart off     (stop that)
 # Missing tools are installed once with winget: FFmpeg always, Go only when
 # there is no fingertip.exe to run yet.
 $ErrorActionPreference = 'Stop'
@@ -33,8 +35,52 @@ function Find-FFmpeg {
   $f
 }
 
+function Stop-Fingertip {
+  # Only this folder's copy. Its FFmpeg stops with it.
+  Get-Process fingertip -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | ForEach-Object {
+    Stop-Process -Id $_.Id -Force
+    $_.WaitForExit(5000) | Out-Null
+  }
+}
+
+function Enable-Autostart($ffmpeg, $extra) {
+  # conhost --headless runs a console program without any window.
+  $quoted = @($extra | Where-Object { $_ } | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } })
+  $argLine = "--headless `"$exe`" -background -ffmpeg `"$ffmpeg`" $($quoted -join ' ')".Trim()
+  $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument $argLine
+  # Checks every minute while you're signed in, so it starts within a minute of
+  # sign-in and comes back if it ever stops. A check does nothing if it's running.
+  $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 1)
+  # Priority 4 is normal. The default, 7, would run the screen capture below
+  # every other program, so a busy PC would make the picture stutter.
+  $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable `
+    -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -Priority 4
+  $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+  $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+  Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal `
+    -Description 'Keeps Fingertip ready so a paired phone can connect at any time.' -Force | Out-Null
+  Start-ScheduledTask -TaskName $taskName
+}
+
 Update-PathFromRegistry
+$taskName = 'Fingertip'
+$autostart = $null
+$rest = @($args)
+if ($rest.Count -gt 0 -and $rest[0] -eq 'autostart') {
+  if ($rest.Count -lt 2 -or $rest[1] -notin 'on', 'off') { throw 'Use: fingertip autostart on   or   fingertip autostart off' }
+  $autostart = $rest[1]
+  $rest = @($rest | Select-Object -Skip 2)
+  # It would make a new key at every start, so no phone would stay paired.
+  if ($rest -match '^--?new-token') { throw 'Run "fingertip -new-token" by itself first, then turn autostart on.' }
+}
 $exe = "$PSScriptRoot\agent\fingertip.exe"
+
+if ($autostart -eq 'off') {
+  if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false }
+  Stop-Fingertip
+  Write-Host 'Autostart is off and Fingertip is stopped. Type "fingertip" to start it yourself.'
+  return
+}
 
 $go = Find-Go
 if (-not $go -and -not (Test-Path $exe)) {
@@ -50,14 +96,33 @@ if (-not $ff) {
   if (-not $ff) { throw 'FFmpeg still not found. Open a new terminal and run this again.' }
 }
 
+# Build next to the running copy, so a failed build doesn't leave you without one.
+$new = "$PSScriptRoot\agent\fingertip.new.exe"
 if ($go) {
+  if (Test-Path $exe) { Copy-Item $exe $new -Force }   # lets Go skip the work when nothing changed
   Push-Location "$PSScriptRoot\agent"
   try {
-    & $go build -o $exe .
-    if ($LASTEXITCODE -ne 0) { throw 'go build failed' }
+    & $go build -trimpath -ldflags '-s -w' -o $new .   # without debug tables, a third smaller
+    if ($LASTEXITCODE -ne 0) { throw 'go build failed. A copy that was already running still is.' }
   } finally { Pop-Location }
 } else {
   Write-Host 'Go not found; running the existing fingertip.exe without rebuilding.'
 }
 
-& $exe -ffmpeg $ff @args
+# The hidden copy holds the port and the .exe, so it makes way now. With
+# autostart on it comes back within a minute after you press Ctrl+C here.
+Stop-Fingertip
+if ($go) {
+  for ($try = 1; ; $try++) {   # antivirus or OneDrive may hold the file for a moment
+    try { Move-Item $new $exe -Force; break } catch { if ($try -ge 10) { throw }; Start-Sleep -Milliseconds 500 }
+  }
+}
+
+if ($autostart -eq 'on') {
+  Enable-Autostart $ff $rest
+  Write-Host 'Autostart is on. Fingertip runs hidden now and after every sign-in.'
+  Write-Host 'Tap the Fingertip icon on your phone to connect. To stop: fingertip autostart off'
+  return
+}
+
+& $exe -ffmpeg $ff @rest

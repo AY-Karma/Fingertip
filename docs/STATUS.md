@@ -1,6 +1,6 @@
 # Fingertip: status and handoff
 
-_Last updated 2026-12-18._ Read this first when you pick up the project.
+_Last updated 2026-12-19._ Read this first when you pick up the project.
 
 ## The goal
 The user's iPhone controls this Windows 11 laptop (Lenovo Legion 82JU, RTX 3060 Laptop GPU) over home Wi-Fi. The laptop screen is mirrored on the phone and touches act on the laptop. General desktop use, **1440p only** (don't propose lower-resolution tests). The user has **no Mac**, so there's no native iOS app. The phone side is a Safari home-screen web app.
@@ -9,12 +9,12 @@ The user's iPhone controls this Windows 11 laptop (Lenovo Legion 82JU, RTX 3060 
 - **Phase 0 (prototype on branch `prototype/phase0-latency`, verdict in `docs/phase0-latency-verdict.md`):** Safari + WebRTC gives **~65 ms median glass-to-glass at 1440p60**, with 0 loss and 0 freezes on 5 GHz. On 2.4 GHz it was ~170 ms plus freezes. **The phone must be on 5 GHz.**
 - **Stack:**
   - Go agent (`agent/`) using Pion WebRTC.
-  - FFmpeg `ddagrab` → `h264_nvenc`: p1/ull, CBR, constrained baseline, VBV of one frame (auto-sized from `-bitrate`), intra refresh every 30 frames, `dup_frames=0` (a still screen sends nothing). FLV pipe framing, which avoids the extra frame of delay `h264reader` adds.
+  - FFmpeg `ddagrab` → `h264_nvenc`: p1/ull, baseline, quality-targeted VBR (`-cq`, `-bitrate` is the ceiling), VBV of one frame, no intra refresh unless `-gop` is set, `dup_frames=0` (a still screen sends nothing). FLV pipe framing, which avoids the extra frame of delay `h264reader` adds.
   - One UDP port (8189) for media. HTTP on 8080 for the page and plain-HTTP signaling (`POST /offer`).
 - **Pairing:** a 24-hex key in `%APPDATA%\Fingertip\config.json`. The QR URL carries `?k=`, and the app keeps `k` in the URL so the home-screen icon stays paired. `-new-token` unpairs every phone.
 - **Load on the PC (measured):**
   - Idle: 0% CPU, 24 MB RAM.
-  - Streaming: ~0.6% CPU and ~150 MB RAM. NVENC ~10–20% busy and +~250 MB VRAM; overall GPU stays near its baseline.
+  - Streaming to the iPhone (2026-12-19, 6 x 12 s): ~0.85% CPU and ~165 MB RAM. Idle: 0% CPU, 20–60 MB RAM. NVENC ~10–20% busy and +~250 MB VRAM; overall GPU stays near its baseline.
   - The user requires PC load to stay "none to negligible". Keep it that way.
 
 ## Done (all on `main`, pushed to the private repo github.com/AY-Karma/Fingertip)
@@ -35,8 +35,8 @@ The user's iPhone controls this Windows 11 laptop (Lenovo Legion 82JU, RTX 3060 
   - Settings: pointer speed, scroll speed, stats overlay.
   - Auto-reconnect, disconnect while backgrounded, screen wake lock, a "Weak Wi-Fi" warning (a small yellow dot in the top-right corner; touches pass through it and the status chip).
 - **Reliability (Phase 2, `agent/encoder.go`):**
-  - FFmpeg can't change bitrate or force an IDR while running. So a new FFmpeg is started next to the live one, and the agent switches on its first frame (the IDR) and kills the old one ("make before break"). The measured gap is ≤ 44 ms, and a new encoder's first frame takes ~0.5 s.
-  - PLI/FIR from the phone triggers this at most once a second. This was a real bug: with intra refresh, NVENC uses an infinite GOP, so libwebrtc froze for good after unrecoverable loss. The phone also sends `kf` if packets arrive but nothing decodes for 2 s.
+  - FFmpeg can't change bitrate while running. So a new FFmpeg is started next to the live one, and the agent switches on its first frame (the IDR) and kills the old one ("make before break"). The measured gap is ≤ 44 ms, and a new encoder's first frame takes ~0.5 s.
+  - PLI/FIR from the phone is answered with a keyframe at most once a second (see "Keyframe on demand" below). Without it libwebrtc freezes for good after unrecoverable loss. The phone also sends `kf` if packets arrive but nothing decodes for 2 s.
   - Adaptive bitrate: the phone sends `{t:'q'}` every second with packets, lost, nacks, jitter-buffer ms, max ping RTT (pings every 500 ms), freezes and kbps. `rateCtl` steps down after 2 bad seconds, or 2 steps at once when severe. It steps up after `upWait` clean busy seconds (starts at 6, doubles when a step up fails within 20 s, max 120). Idle seconds don't count. The ladder is fixed at 1440p, with 30 fps on the last step. The step the last connection ended on is remembered.
   - The NACK responder buffer was raised to 4096 packets.
 - **Clipboard (`clipsync.go`, `clipboard_windows.go`):**
@@ -55,19 +55,39 @@ The user's iPhone controls this Windows 11 laptop (Lenovo Legion 82JU, RTX 3060 
   - While hidden or locked, the phone runs nothing: no connection, pings, stats timer or retries.
   - On `visibilitychange` hidden and on `pagehide`, it sends `{t:'bye'}` on the data channel plus a `sendBeacon('/bye?k=&s=<session>')` fallback. The agent closes only the named session, so a late beacon can't kill a newer one. The `X-Session` header on `/offer` gives the session id.
   - ICE timeouts are 3 s disconnected, 6 s failed, 1 s keepalive, so a vanished phone is dropped sooner.
-  - On `visibilitychange` visible and on `pageshow`, the phone reconnects at once. It sends the offer 150 ms after its first ICE candidate instead of waiting up to 1.5 s for gathering to finish.
+  - On `visibilitychange` visible and on `pageshow`, the phone reconnects at once. It sends the offer at its first ICE candidate instead of waiting up to 1.5 s for gathering to finish.
   - The agent starts FFmpeg when the offer arrives, in parallel with ICE/DTLS. It holds frames in `pending` until Connected, then flushes them. Probe: first frame out 544 ms after the offer (logged per session).
 - **Auto-update of the phone app:** the agent fingerprints the embedded `web/` files (`webBuild`) and sends it as `X-Build` on `/offer`. A page that loaded with a different build reloads itself on reconnect. So after an agent restart the phone needs no manual reload. Pages from before this change still need one manual reload: close the app in the app switcher and reopen it.
 - **Tooling:** `run.ps1` builds and runs. `fingertip.cmd` / `fingerprint.cmd` start it from any folder once the repo is on the user PATH (already done). `agent/cmd/probe` is a fake phone used for smoke tests. It checks pairing 401/200, fps and the control channel. With `-full` it also checks a PLI → keyframe, the switch gap, the step-down and clipboard sync both ways (this overwrites the PC clipboard). The README documents the controls and the measured load.
 
+- **Always ready (2026-12-19):** `fingertip autostart on|off`. A per-user scheduled task "Fingertip" runs `conhost --headless fingertip.exe -background` and checks every minute, so it also recovers from a crash. It logs to `%APPDATA%\Fingertip\agent.log`. On for the user's PC. `awake_windows.go` nudges the mouse on connect to turn the screen on. **Fingertip must not change when the PC sleeps unless the user asks** (user's rule): `-awake` is off by default, and when set keeps the PC awake while plugged in or connected. `rtcAPI` rebinds the media socket when the PC's addresses change. `karma.local` works from the iPhone.
+- **Own network only (2026-12-19):** `netguard.go` drops TCP connections whose source isn't loopback, link-local or in one of the PC's own subnets (IPv6: same /64), before reading them. Needed because the PC has public IPv6 addresses and the firewall rule allows any remote. Tests in `netguard_test.go`. Not tried from a real outside device.
+- **Lighter and faster (2026-12-19, five rounds). Rule from the user: no change may make it slower, laggier, less sharp or less reliable.** Measured on this laptop with fixed recordings and a fake phone, **not yet on the iPhone**.
+  - **Quality target instead of constant bitrate** (`encCfg.quality`): scrolling 20.1 → 9.3 Mbit/s, typing 17.6 → under 0.1, video still at the 20 ceiling. SSIM is equal or better than before in brightness and colour, from 20M down to 1.6M. The colour offset (`-qp_cb_offset`) matters: without it coloured text got softer. Trade-off: the first frame of a whole new screen is bigger (about 340 KB instead of 160 KB), but it's sharp at once instead of after about half a second. AMF and QSV still use constant bitrate (no hardware to test on).
+  - **Keyframe on demand** (`askKeyframe`, NVENC and x264): a `setpts` command typed into FFmpeg's stdin jumps the stream clock an hour, which trips `-force_key_frames`. Recovery 690 → 111 ms, with no second encoder. A still screen, a failure or another encoder uses make-before-break as before.
+  - **Phone page** (`static.go`): pre-compressed with ETags. First open 45 → 17 KB, later opens 0.6 KB. Text on the page is only redrawn when it changes.
+  - **Agent:** frames are converted in place, only the two WebRTC interceptors a sender needs are loaded, and memory goes back to Windows 30 s after a session (70 → 51 MB). The exe is 12.5 MB (was 17.9).
+  - **Tried and dropped:** drawing the pointer on the phone. FFmpeg sends a frame on every pointer move even with `draw_mouse=0`, so it saves nothing, and the pointer would run ahead of a window being dragged.
+  - **Frame timestamps** (`writeFrame`, `TestFrameTimes`): each frame was stamped with the gap before the previous one. After a pause the phone held moving frames too long. A model of libwebrtc's timing puts it at about 186 → 24 ms when scrolling after typing; measure it on the iPhone.
+  - **Rate control** counts loss over at least 300 packets, so a few lost packets on a nearly still screen no longer lower the quality.
+  - **First picture** comes about 40 ms sooner (533 → 494 ms): the encoder starts before the handshake.
+  - **Phone:** the first move in a screen frame goes out at once, pending moves go before a button press, a request to a sleeping PC gives up after 8 s, and the page sends its offer as soon as it knows an address.
+  - **Autostart ran below normal priority** (the task scheduler's default, 7), so a busy PC could make the picture stutter. It's 4, normal, now. `run.ps1` also builds next to the running copy, so a failed build doesn't leave the user without one.
+  - **Known cost:** frame sizes vary more now, so in constant motion the browser buffers more: 20–26 ms against 12–14 (Edge, simulated 120 Mbit/s). **Next to try on the iPhone:** WebRTC's playout-delay header at 20 ms, which brought it to 11 ms in the same test, with about 1% fewer frames at 1% loss. Not added yet.
+- **Tests must stay on loopback with mDNS off** (`perf_test.go`), or every `go test` makes Windows Firewall ask.
+- **iPhone Low Power Mode** blocks video autoplay: `#tapStart` asks for one tap.
+- **Rate control:** the phone's freeze count only matters together with resends, loss or delay (a still screen also counts as a freeze). Tests in `ratectl_test.go`.
+
 ## Pending / not yet verified
+0. **The 2026-12-19 lighter version on the real iPhone**: sharpness when switching windows, no yellow dot, reconnects.
+0. **With the lid closed, and autostart after a real restart/sign-in:** not tested yet. Connecting while the screen is off passed on 2026-12-19 (screen on 0.3 s after the offer, first frame after 1.0 s).
 1. **On-iPhone testing of Phase 1**: gestures, the iOS keyboard, Zoom mode, the smaller bars. So far only laptop-side probes and `node --check` have been run.
 2. **Bitrate:** the default is now **20M** (user's call, "for now"; was 8M). On the laptop 20M gave 60 fps, ~17 Mbit/s, NVENC 10–18%. Still to confirm on the phone: no yellow Weak Wi-Fi dot and 0% loss (stats overlay). If it struggles, drop to 15M.
 3. **Re-check latency with busy content** (scrolling, video). Phase 0 only measured a still clock.
 4. **Needs the phone:** test Chrome on iPhone (QR opens in the default browser), and the Home Screen tip per browser.
 5. **README rewrite** (committed): `README.md`, `docs/assets/*.svg` (made by a generator script, not yet in the repo) and `docs/research/readme-patterns.md`. The README uses `<details name=...>` groups as switchable sections and a Mermaid `xychart-beta`; neither has been checked on github.com.
 6. **Phase 2 left:** audio, monitor switching, tuning from user feedback. Test the clipboard and adaptive bitrate on the iPhone, ideally once on 2.4 GHz too. Tune the thresholds in `rateCtl.update` if 5 GHz ever steps down for no reason. Possible next upgrades for weak links: packet pacing, and Wi-Fi adapter power-saving off on the laptop.
-7. **Phase 3:** start with Windows, a Windows service so UAC prompts and the lock screen can be controlled (SendInput is blocked there today), a tray icon with QR / status / unpair, HTTPS for the page plus one-time approval on the PC for a new phone.
+7. **Phase 3:** a Windows service so UAC prompts and the lock screen can be controlled (SendInput is blocked there today), a tray icon with QR / status / unpair, HTTPS for the page plus one-time approval on the PC for a new phone.
 
 ## Working notes
 - Go and FFmpeg are portable copies under `%LOCALAPPDATA%\phase0-tools\`. The winget Go MSI got stuck on UAC. `run.ps1` finds the tools. FFmpeg 9.1 has `ddagrab` and NVENC intra-refresh.

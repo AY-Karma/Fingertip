@@ -1,6 +1,7 @@
 :root {
   --bg: #000;
   --glass: rgba(28, 30, 36, 0.62);
+  --bar: rgba(28, 30, 36, 0.9); /* no blur: over live video it would be redone every frame */
   --glass-hi: rgba(60, 64, 74, 0.9);
   --line: rgba(255, 255, 255, 0.12);
   --text: #f2f3f5;
@@ -24,13 +25,24 @@ html, body {
   position: absolute; left: 0; top: 0; transform-origin: 0 0;
   background: #000; pointer-events: none;
 }
+#video::-webkit-media-controls-start-playback-button { display: none; } /* #tapStart replaces it */
 #surface { position: absolute; inset: 0; touch-action: none; z-index: 1; }
+#tapStart {
+  position: fixed; inset: 0; z-index: 3; border-radius: 0; background: rgba(0, 0, 0, .55);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+  padding: 24px; white-space: normal; text-align: center;
+}
+#tapStart[hidden] { display: none; }
+#tapStart:active { background: rgba(0, 0, 0, .4); }
+#tapStart circle { fill: var(--accent); }
+#tapStart path { fill: #fff; }
+#tapStart b { font-size: 17px; margin-top: 6px; }
+#tapStart span { font-size: 13px; color: var(--muted); max-width: 260px; }
 
 .bar {
-  position: fixed; z-index: 5; display: flex; gap: 6px; align-items: center;
-  background: var(--glass); border: 1px solid var(--line); border-radius: 16px;
-  -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
-  padding: 3px; gap: 2px; border-radius: 12px;
+  position: fixed; z-index: 5; display: flex; gap: 2px; align-items: center;
+  background: var(--bar); border: 1px solid var(--line); border-radius: 12px;
+  padding: 3px;
 }
 #toolbar {
   left: 50%; transform: translateX(-50%);
@@ -39,12 +51,12 @@ html, body {
   overflow-x: auto; scrollbar-width: none;
 }
 #toolbar.hidden { display: none; }
+.bar[hidden] { display: none; }
 #keys {
   left: calc(8px + var(--safe-l)); right: calc(8px + var(--safe-r));
   bottom: calc(44px + var(--safe-b));
   overflow-x: auto; scrollbar-width: none; flex-wrap: nowrap;
 }
-#keys.above-kbd { bottom: 6px; }
 .bar::-webkit-scrollbar { display: none; }
 
 button {

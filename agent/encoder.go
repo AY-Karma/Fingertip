@@ -2,13 +2,16 @@ package main
 
 // Capture + encode, and keeping the stream healthy on a changing Wi-Fi link.
 //
-// FFmpeg can't change bitrate or emit a keyframe on request while it runs, so
-// both are done by starting a fresh FFmpeg next to the running one. The old one
-// keeps streaming until the new one delivers its first frame (always an IDR),
-// then it is stopped. The picture never pauses, and the phone gets a clean
-// keyframe, which is what it needs after unrecoverable packet loss (with
-// intra-refresh there are no other keyframes, so without this a lost packet
-// can freeze the picture for good).
+// After unrecoverable packet loss the phone needs a keyframe. FFmpeg has no
+// command for that, but it does take filter commands while it runs: askKeyframe
+// moves the stream's clock an hour ahead, and -force_key_frames makes a keyframe
+// whenever an hour has passed. The phone gets it in about 0.1 s.
+//
+// FFmpeg can't change bitrate while it runs, so that is done by starting a fresh
+// FFmpeg next to the running one. The old one keeps streaming until the new one
+// delivers its first frame (always a keyframe), then it is stopped. The picture
+// never pauses. It is also the way to a keyframe when the first way can't work:
+// on a still screen (no frames to turn into one) and on encoders not tested with it.
 
 import (
 	"context"
@@ -18,9 +21,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pion/webrtc/v4"
@@ -33,9 +38,36 @@ func (c encCfg) String() string {
 	return fmt.Sprintf("%.1f Mbit/s @ %d fps", float64(c.kbps)/1000, c.fps)
 }
 
+// quality is what the encoder aims for at this bitrate step: a target for the
+// picture (lower is sharper) and an extra for colour, which makes coloured text
+// as clean as black text. Measured against the old constant bitrate at each step
+// on scrolling, typing and video: never less sharp in brightness or colour.
+// Slower steps aim lower, so a whole new screen still crosses a weak link quickly.
+func (c encCfg) quality() (picture, colour int) {
+	steps := max(0, math.Log2(20000/float64(c.kbps)))
+	return 29 + int(math.Round(2.5*steps)), -max(0, int(math.Round(9-2.3*steps)))
+}
+
 type encoder struct {
-	cfg encCfg
-	cmd *exec.Cmd
+	cfg   encCfg
+	cmd   *exec.Cmd
+	stdin io.Writer // takes keyframe requests; nil if this encoder can't
+	jumps int       // keyframes asked for so far
+}
+
+// keyframeArgs let askKeyframe work. FFmpeg looks at its input 10 times a second
+// at most, and only when it wakes up, hence the short -stats_period.
+var keyframeArgs = []string{"-forced-idr", "1", "-force_key_frames", "expr:if(isnan(prev_forced_t),1,gte(t,prev_forced_t+3600))"}
+
+func canAskKeyframe(kind string) bool { return kind == "nvenc" || kind == "x264" }
+
+func (e *encoder) askKeyframe() bool {
+	if e.stdin == nil {
+		return false
+	}
+	e.jumps++
+	_, err := fmt.Fprintf(e.stdin, "csetpts -1 expr PTS+%d/TB\n", e.jumps*3600)
+	return err == nil
 }
 
 // The PC's video encoder, picked once at startup: the first of these that works.
@@ -64,18 +96,26 @@ func ffmpegArgsFor(kind string, c encCfg, output []string) []string {
 	if *flagBufsize != "" {
 		buf = *flagBufsize
 	}
-	gop := strconv.Itoa(*flagGOP)
+	gop := strconv.Itoa(max(*flagGOP, 30))
+	cq, colour := c.quality()
 	rc := []string{"-b:v", rate, "-maxrate", rate, "-bufsize", buf, "-bf", "0"}
-	a := []string{"-hide_banner", "-loglevel", "warning",
+	a := []string{"-hide_banner", "-loglevel", "warning", "-stats_period", "0.05",
 		"-fflags", "nobuffer", "-probesize", "32", "-analyzeduration", "0",
 		// dup_frames=0: when nothing on screen changes, no frames are captured,
 		// encoded or sent, so a still desktop costs almost nothing.
 		"-f", "lavfi", "-i", fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=1:dup_frames=0", *flagOutput, c.fps)}
 	switch kind {
 	case "nvenc": // takes the captured GPU frames directly
-		a = append(a, "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0", "-rc", "cbr")
-		a = append(a, rc...)
-		a = append(a, "-g", gop, "-profile:v", "baseline", "-intra-refresh", "1", "-single-slice-intra-refresh", "1")
+		a = append(a, "-vf", "setpts=PTS", "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0", "-bf", "0", "-profile:v", "baseline")
+		// Aim for a quality, with the bitrate as the ceiling: each frame costs only
+		// what changed on screen. A constant bitrate spent 20 Mbit/s on a blinking
+		// caret, and still showed a new window blurry at first.
+		a = append(a, "-rc", "vbr", "-cq", strconv.Itoa(cq), "-qp_cb_offset", strconv.Itoa(colour), "-qp_cr_offset", strconv.Itoa(colour), "-b:v", "0", "-maxrate", rate, "-bufsize", buf)
+		if *flagGOP > 0 {
+			a = append(a, "-g", gop, "-intra-refresh", "1", "-single-slice-intra-refresh", "1")
+		} else { // browsers recover from loss with a resend or a keyframe request, never from a rolling refresh
+			a = append(a, "-g", "36000")
+		}
 	case "amf": // takes GPU frames directly; no intra refresh, so a long GOP and keyframes on request
 		a = append(a, "-c:v", "h264_amf", "-usage", "ultralowlatency", "-quality", "speed", "-rc", "cbr")
 		a = append(a, rc...)
@@ -86,17 +126,22 @@ func ffmpegArgsFor(kind string, c encCfg, output []string) []string {
 		a = append(a, rc...)
 		a = append(a, "-g", gop, "-profile:v", "baseline", "-int_ref_type", "1", "-int_ref_cycle_size", gop)
 	case "x264": // frames come back from the GPU to the CPU
-		a = append(a, "-vf", "hwdownload,format=bgra,format=yuv420p",
-			"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency")
-		a = append(a, rc...)
-		a = append(a, "-g", gop, "-profile:v", "baseline", "-intra-refresh", "1")
+		a = append(a, "-vf", "setpts=PTS,hwdownload,format=bgra,format=yuv420p",
+			"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-bf", "0", "-profile:v", "baseline")
+		// Same idea as NVENC above. x264's scale sits about 10 lower for the same
+		// look, and its colour needs a third of the extra.
+		a = append(a, "-crf", strconv.Itoa(cq-10), "-x264-params", fmt.Sprintf("chroma-qp-offset=%d", colour/3), "-maxrate", rate, "-bufsize", buf, "-g", "36000")
+	}
+	if canAskKeyframe(kind) {
+		a = append(a, keyframeArgs...)
 	}
 	return append(a, output...)
 }
 
 // pickEncoder tries each encoder with one real captured frame and keeps the
-// first that works (about half a second each).
-func pickEncoder(ff string) {
+// first that works (about half a second each). It reports false when none does,
+// which also happens while the screen is locked.
+func pickEncoder(ff string) bool {
 	want := strings.ToLower(*flagEncoder)
 	for _, k := range encoderKinds {
 		if want != "auto" && want != k.id {
@@ -109,7 +154,7 @@ func pickEncoder(ff string) {
 		if err == nil {
 			chosenEncoder = k.id
 			log.Printf("video encoder: %s", k.label)
-			return
+			return true
 		}
 		if want != "auto" {
 			log.Fatalf("encoder %s doesn't work on this PC: %s", k.id, strings.TrimSpace(string(out)))
@@ -118,7 +163,22 @@ func pickEncoder(ff string) {
 	if want != "auto" {
 		log.Fatalf("unknown -encoder %q (use auto, nvenc, amf, qsv or x264)", want)
 	}
-	log.Fatal("no video encoder works on this PC (not even x264); is the screen captureable? Try updating graphics drivers")
+	return false
+}
+
+var (
+	encoderMu sync.Mutex
+	encoderOK bool
+)
+
+// ensureEncoder picks the encoder if that hasn't worked yet.
+func ensureEncoder(ff string) bool {
+	encoderMu.Lock()
+	defer encoderMu.Unlock()
+	if !encoderOK {
+		encoderOK = pickEncoder(ff)
+	}
+	return encoderOK
 }
 
 // parseKbps reads "20M", "8000k" or "8000000".
@@ -193,18 +253,35 @@ func (s *session) switchEncoder(cfg encCfg, why string) {
 func (s *session) requestKeyframe(why string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || s.live == nil || s.next != nil || time.Since(s.lastSwitch) < time.Second {
+	if s.closed || s.live == nil || s.next != nil || time.Since(s.lastSwitch) < time.Second || time.Since(s.lastKey) < time.Second {
 		return
 	}
 	s.keyframes++
-	s.startLocked(why)
+	asked := time.Now()
+	s.lastKey = asked
+	// Only a moving picture has a next frame to turn into a keyframe.
+	if time.Since(time.Unix(0, s.lastFrame.Load())) > 50*time.Millisecond || !s.live.askKeyframe() {
+		s.startLocked(why)
+		return
+	}
+	log.Printf("[s%d] keyframe asked (%s)", s.id, why)
+	time.AfterFunc(250*time.Millisecond, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !s.closed && s.live != nil && s.next == nil && s.lastIDR.Load() < asked.UnixNano() {
+			s.startLocked("no keyframe yet")
+		}
+	})
 }
 
 func (s *session) startLocked(why string) {
 	e := &encoder{cfg: s.wantCfg}
 	cmd := exec.Command(s.ff, ffmpegArgs(e.cfg)...)
-	cmd.Stderr = prefixWriter{fmt.Sprintf("[s%d ffmpeg] ", s.id)}
+	cmd.Stderr = &prefixWriter{p: fmt.Sprintf("[s%d ffmpeg] ", s.id)}
 	out, err := cmd.StdoutPipe()
+	if err == nil && canAskKeyframe(chosenEncoder) {
+		e.stdin, err = cmd.StdinPipe()
+	}
 	if err == nil {
 		err = cmd.Start()
 	}
@@ -269,7 +346,7 @@ func (s *session) onFrame(e *encoder, au []byte) {
 	s.mu.Lock()
 	var old *encoder
 	switched := false
-	if s.next == e {
+	if s.next == e && !s.closed {
 		old, s.live, s.next, switched = s.live, e, nil, true
 		if s.wantCfg != e.cfg { // the target moved while this one was starting
 			s.startLocked("catching up")
@@ -288,9 +365,13 @@ func (s *session) onFrame(e *encoder, au []byte) {
 		return
 	}
 	now := time.Now()
-	d := time.Second / time.Duration(e.cfg.fps)
+	s.lastFrame.Store(now.UnixNano())
+	if len(au) > 4 && au[4]&0x1f == 7 { // only keyframes start with an SPS
+		s.lastIDR.Store(now.UnixNano())
+	}
+	var since time.Duration // the frame before this one
 	if !s.lastWrite.IsZero() {
-		d = now.Sub(s.lastWrite)
+		since = now.Sub(s.lastWrite)
 	}
 	s.lastWrite = now
 	if !s.connected { // handshake still running: hold the frames (from the newest keyframe on)
@@ -298,7 +379,7 @@ func (s *session) onFrame(e *encoder, au []byte) {
 			s.pending = s.pending[:0]
 		}
 		if len(s.pending) < 240 {
-			s.pending = append(s.pending, media.Sample{Data: au, Duration: d})
+			s.pending = append(s.pending, media.Sample{Data: au, Duration: since})
 		}
 		return
 	}
@@ -308,9 +389,19 @@ func (s *session) onFrame(e *encoder, au []byte) {
 	}
 	s.frames.Add(1)
 	s.bytes.Add(int64(len(au)))
-	if err := s.track.WriteSample(media.Sample{Data: au, Duration: d}); err != nil && !errors.Is(err, io.ErrClosedPipe) {
+	if err := s.writeFrame(au, since); err != nil && !errors.Is(err, io.ErrClosedPipe) {
 		log.Printf("[s%d] write: %v", s.id, err)
 	}
+}
+
+// writeFrame sends a frame stamped with its own time. Pion adds a sample's
+// duration to the clock after the sample, which would stamp every frame with the
+// time of the one before. After a pause that looks like a very late frame, and
+// the phone answers by holding back the frames that follow (tens to hundreds of
+// ms once typing and scrolling mix). So the clock is moved first, by an empty sample.
+func (s *session) writeFrame(au []byte, since time.Duration) error {
+	s.track.WriteSample(media.Sample{Duration: since})
+	return s.track.WriteSample(media.Sample{Data: au})
 }
 
 // ---------- adaptive bitrate ----------
@@ -325,7 +416,7 @@ func (s *session) onFrame(e *encoder, au []byte) {
 type rateCtl struct {
 	idx      int
 	bad      int
-	goodBusy int
+	goodBusy float64
 	upWait   int // clean busy seconds needed before trying the next step up
 	lastUp   time.Time
 	lastDown time.Time
@@ -370,15 +461,18 @@ func (rc *rateCtl) update(q quality, ladder []encCfg, settling bool, now time.Ti
 		base = min(base, r)
 	}
 	queue := q.Rtt - base // extra delay from packets queueing on the link
-	loss, nack := 0.0, 0.0
-	if n := q.Pk + q.Ls; n >= 30 { // too few packets to judge on a still screen
-		loss, nack = q.Ls/n, q.Nk/n
-	}
+	// A mostly still screen sends few packets, and one or two lost among them say
+	// nothing about the link, so the shares are taken of at least 300.
+	n := max(300, q.Pk+q.Ls)
+	loss, nack := q.Ls/n, q.Nk/n
 	cur := ladder[rc.idx]
 	busy := q.Kbps >= 0.3*float64(cur.kbps)
+	// The phone also counts a freeze when a still screen simply sends no frames for
+	// a moment. It only means trouble together with resends, loss or delay.
+	froze := q.Fz > 0 && (loss > 0.01 || nack > 0.01 || queue > 40)
 	severe := loss > 0.12 || queue > 150 || q.Jb > 250
-	bad := severe || loss > 0.03 || nack > 0.08 || (queue > 40 && q.Rtt > 50) || q.Jb > 120 || q.Fz > 0
-	good := loss < 0.01 && nack < 0.02 && queue < 20 && q.Jb < 80 && q.Fz == 0
+	bad := severe || loss > 0.03 || nack > 0.08 || (queue > 40 && q.Rtt > 50) || q.Jb > 120 || froze
+	good := loss < 0.01 && nack < 0.02 && queue < 20 && q.Jb < 80 && !froze
 	if settling { // a switch is under way; judge the new setting once it's running
 		rc.bad, rc.goodBusy = 0, 0
 		return ""
@@ -400,16 +494,18 @@ func (rc *rateCtl) update(q quality, ladder []encCfg, settling bool, now time.Ti
 			rc.upWait = min(rc.upWait*2, 120)
 		}
 		rc.lastDown = now
-		return fmt.Sprintf("Wi-Fi struggling: loss %.1f%%, resends %.1f%%, delay +%.0f ms, buffer %.0f ms",
-			loss*100, nack*100, queue, q.Jb)
+		return fmt.Sprintf("Wi-Fi struggling: loss %.1f%%, resends %.1f%%, delay +%.0f ms, buffer %.0f ms, freezes %.0f",
+			loss*100, nack*100, queue, q.Jb, q.Fz)
 	}
 	switch {
 	case good && busy:
 		rc.goodBusy++
+	case good && q.Pk > 0: // light traffic proves less about the link, so it counts for less
+		rc.goodBusy += 0.25
 	case !good:
 		rc.goodBusy = 0
-	} // idle seconds (still screen) neither count nor reset
-	if rc.idx > 0 && rc.goodBusy >= rc.upWait {
+	} // seconds with nothing sent (still screen) neither count nor reset
+	if rc.idx > 0 && rc.goodBusy >= float64(rc.upWait) {
 		rc.idx--
 		rc.goodBusy = 0
 		rc.lastUp = now
@@ -435,7 +531,7 @@ func (s *session) markConnected() {
 		return
 	}
 	for _, smp := range s.pending {
-		s.track.WriteSample(smp)
+		s.writeFrame(smp.Data, smp.Duration)
 	}
 	if len(s.pending) > 0 && !s.shown {
 		s.shown = true

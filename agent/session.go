@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/json"
@@ -12,6 +13,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,27 +25,57 @@ import (
 	"github.com/pion/ice/v4"
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/nack"
+	"github.com/pion/interceptor/pkg/report"
 	"github.com/pion/rtcp"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 )
 
-func newAPI() *webrtc.API {
-	m := &webrtc.MediaEngine{}
-	if err := m.RegisterDefaultCodecs(); err != nil {
-		log.Fatal(err)
+// rtcAPI hands out the WebRTC API for the PC's current network addresses. The
+// media socket is bound to the addresses that exist when it's made, so it is
+// made again when they change: Fingertip can start before the Wi-Fi is up, and
+// the router can hand out a new address later.
+type rtcAPI struct {
+	mu    sync.Mutex
+	api   *webrtc.API
+	mux   io.Closer
+	addrs string
+}
+
+func (a *rtcAPI) get() (*webrtc.API, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	var ips []string
+	for _, ip := range lanIPs() {
+		ips = append(ips, ip.ip.String())
 	}
-	ir := &interceptor.Registry{}
-	// NACK responder etc. It keeps the last 4096 packets (~2 s at 20 Mbit/s), so
-	// resends still work when a busy 2.4 GHz link has long delays.
-	if err := webrtc.RegisterDefaultInterceptorsWithOptions(m, ir,
-		webrtc.WithNackResponderOptions(nack.ResponderSize(4096))); err != nil {
+	sort.Strings(ips)
+	addrs := strings.Join(ips, " ")
+	if a.api != nil && addrs == a.addrs {
+		return a.api, nil
+	}
+	if a.mux != nil {
+		log.Printf("network changed, now on %s", addrs)
+		a.mux.Close()
+		a.api, a.mux = nil, nil
+	}
+	api, mux, err := newAPI()
+	if err != nil {
+		return nil, err
+	}
+	a.api, a.mux, a.addrs = api, mux, addrs
+	return api, nil
+}
+
+func newAPI() (*webrtc.API, io.Closer, error) {
+	m, ir, err := mediaSetup()
+	if err != nil {
 		log.Fatal(err)
 	}
 	se := webrtc.SettingEngine{}
 	udpMux, err := ice.NewMultiUDPMuxFromPort(*flagUDP, ice.UDPMuxFromPortWithNetworks(ice.NetworkTypeUDP4))
 	if err != nil {
-		log.Fatalf("UDP port %d busy (is another copy running?): %v", *flagUDP, err)
+		return nil, nil, fmt.Errorf("UDP port %d busy (is another copy running?): %w", *flagUDP, err)
 	}
 	se.SetICEUDPMux(udpMux)
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
@@ -49,7 +83,40 @@ func newAPI() *webrtc.API {
 	// Notice a phone that vanished without saying bye (app frozen, Wi-Fi gone)
 	// within ~3 s instead of ~5 s, so the PC stops capturing sooner.
 	se.SetICETimeouts(3*time.Second, 6*time.Second, time.Second)
-	return webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(ir), webrtc.WithSettingEngine(se))
+	return webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(ir), webrtc.WithSettingEngine(se)), udpMux, nil
+}
+
+// mediaSetup lists the codecs and the per-packet helpers. Pion's defaults also
+// watch incoming media and keep statistics; the agent only sends and reads
+// neither, so just the two helpers that matter to a sender run: resends and
+// sender reports.
+func mediaSetup() (*webrtc.MediaEngine, *interceptor.Registry, error) {
+	m := &webrtc.MediaEngine{}
+	ir := &interceptor.Registry{}
+	// It keeps the last 4096 packets (~2 s at 20 Mbit/s), so resends still work
+	// when a busy 2.4 GHz link has long delays.
+	resend, err := nack.NewResponderInterceptor(nack.ResponderSize(4096))
+	if err != nil {
+		return nil, nil, err
+	}
+	reports, err := report.NewSenderInterceptor()
+	if err != nil {
+		return nil, nil, err
+	}
+	ir.Add(resend)
+	ir.Add(reports)
+	if err := m.RegisterDefaultCodecs(); err != nil {
+		return nil, nil, err
+	}
+	// The rest keeps the answer the phone gets the same as with Pion's defaults.
+	m.RegisterFeedback(webrtc.RTCPFeedback{Type: "nack"}, webrtc.RTPCodecTypeVideo)
+	m.RegisterFeedback(webrtc.RTCPFeedback{Type: "nack", Parameter: "pli"}, webrtc.RTPCodecTypeVideo)
+	m.RegisterFeedback(webrtc.RTCPFeedback{Type: webrtc.TypeRTCPFBTransportCC}, webrtc.RTPCodecTypeVideo)
+	if err := webrtc.ConfigureSimulcastExtensionHeaders(m); err != nil {
+		return nil, nil, err
+	}
+	return m, ir, m.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{
+		URI: "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"}, webrtc.RTPCodecTypeVideo)
 }
 
 type session struct {
@@ -72,6 +139,9 @@ type session struct {
 	lastSwitch time.Time
 	failures   []time.Time
 	keyframes  int
+	lastKey    time.Time    // when a keyframe was last asked for
+	lastFrame  atomic.Int64 // last frame from the live encoder, Unix ns
+	lastIDR    atomic.Int64 // last keyframe among them, Unix ns
 	ladder     []encCfg
 	rc         rateCtl
 	writeMu    sync.Mutex // serialises frame writes and encoder hand-over
@@ -106,17 +176,28 @@ func closeCurrent() {
 	}
 }
 
-func handleOffer(w http.ResponseWriter, r *http.Request, api *webrtc.API, ff string) {
+func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "POST only", http.StatusMethodNotAllowed)
 		return
 	}
 	var offer webrtc.SessionDescription
-	if err := json.NewDecoder(r.Body).Decode(&offer); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&offer); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	closeCurrent() // one phone at a time: a new connection replaces the old one
+	wakeDisplay()
+	if !ensureEncoder(ff) {
+		http.Error(w, "the PC's screen can't be captured right now (is it locked?)", http.StatusServiceUnavailable)
+		return
+	}
+	api, err := rtc.get()
+	if err != nil {
+		log.Print(err)
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 
 	pc, err := api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
@@ -143,8 +224,13 @@ func handleOffer(w http.ResponseWriter, r *http.Request, api *webrtc.API, ff str
 	s := &session{id: nextID, pc: pc, track: track, ff: ff, in: &inputState{}, ladder: buildLadder(), offerAt: time.Now()}
 	s.rc = rateCtl{idx: min(startRung(), len(s.ladder)-1), upWait: 6}
 	s.wantCfg = s.ladder[s.rc.idx]
+	old := cur
 	cur = s
 	curMu.Unlock()
+	if old != nil { // two offers at the same time
+		old.close("replaced")
+	}
+	go s.switchEncoder(s.wantCfg, "phone connecting") // warm up while the handshake runs
 
 	go func() { // drain RTCP (feeds the NACK responder), answer keyframe requests
 		for {
@@ -201,8 +287,11 @@ func handleOffer(w http.ResponseWriter, r *http.Request, api *webrtc.API, ff str
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	go s.switchEncoder(s.wantCfg, "phone connecting") // warm up while the handshake runs
 	<-gather
+	if r.Context().Err() != nil {
+		s.close("phone gave up")
+		return
+	}
 	log.Printf("[s%d] phone connected from %s", s.id, r.RemoteAddr)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Session", strconv.Itoa(s.id)) // the phone quotes it when it says bye
@@ -308,19 +397,35 @@ func (s *session) close(why string) {
 		}
 	}
 	s.pc.Close()
+	s.in.releaseAll() // a press may have arrived in between
 	curMu.Lock()
 	if cur == s {
 		cur = nil
 	}
 	lastRung, lastRungAt = rung, time.Now()
 	curMu.Unlock()
+	time.AfterFunc(30*time.Second, freeIdleMemory)
+}
+
+// freeIdleMemory gives a finished session's memory back to Windows. It does
+// nothing while a phone is connected, so it can't disturb a stream, and it
+// comes late enough that a quick reconnect finds the memory still there.
+func freeIdleMemory() {
+	curMu.Lock()
+	idle := cur == nil
+	curMu.Unlock()
+	if idle {
+		runtime.GC() // buffers in sync.Pools survive one collection
+		debug.FreeOSMemory()
+	}
 }
 
 // ---------- FLV -> H.264 access units ----------
 
 // pumpFLV turns ffmpeg's FLV output into Annex-B access units, one per frame.
+// Each frame gets its own memory, so emit may keep it (session.pending does).
 func pumpFLV(r io.Reader, emit func([]byte)) error {
-	br := bufio.NewReaderSize(r, 1<<20)
+	br := bufio.NewReaderSize(r, 1<<16) // ffmpeg writes at most 32 KB at a time
 	hdr := make([]byte, 13)
 	if _, err := io.ReadFull(br, hdr); err != nil {
 		return err
@@ -349,9 +454,9 @@ func pumpFLV(r io.Reader, emit func([]byte)) error {
 		case 0: // AVCDecoderConfigurationRecord
 			spspps = avcConfigToAnnexB(data)
 		case 1:
-			au := avccToAnnexB(data)
-			if key && !hasNAL(au, 7) {
-				au = append(append([]byte{}, spspps...), au...)
+			au, hasSPS := avccToAnnexB(data)
+			if key && !hasSPS {
+				au = append(spspps[:len(spspps):len(spspps)], au...)
 			}
 			if len(au) > 0 {
 				emit(au)
@@ -388,39 +493,49 @@ func avcConfigToAnnexB(d []byte) []byte {
 	return out
 }
 
-func avccToAnnexB(d []byte) []byte {
-	var out []byte
-	for len(d) >= 4 {
-		l := int(binary.BigEndian.Uint32(d))
-		d = d[4:]
-		if l > len(d) || l == 0 {
+// avccToAnnexB turns a frame's 4-byte NAL lengths into 4-byte start codes, in
+// place: d is overwritten and the result shares its memory. It also reports
+// whether the frame carries its own SPS.
+func avccToAnnexB(d []byte) (au []byte, hasSPS bool) {
+	w := 0 // end of what is kept; only behind p once something was dropped
+	for p := 0; p+4 <= len(d); {
+		l := int(binary.BigEndian.Uint32(d[p:]))
+		if l == 0 || l > len(d)-p-4 {
 			break
 		}
-		if d[0]&0x1f != 9 { // drop AUD
-			out = append(out, 0, 0, 0, 1)
-			out = append(out, d[:l]...)
+		typ := d[p+4] & 0x1f
+		if typ != 9 { // drop AUD
+			if w != p {
+				copy(d[w+4:], d[p+4:p+4+l])
+			}
+			d[w], d[w+1], d[w+2], d[w+3] = 0, 0, 0, 1
+			w += 4 + l
+			hasSPS = hasSPS || typ == 7
 		}
-		d = d[l:]
+		p += 4 + l
 	}
-	return out
+	return d[:w], hasSPS
 }
 
-func hasNAL(annexb []byte, typ byte) bool {
-	for i := 0; i+4 < len(annexb); i++ {
-		if annexb[i] == 0 && annexb[i+1] == 0 && annexb[i+2] == 1 && annexb[i+3]&0x1f == typ {
-			return true
-		}
-	}
-	return false
+type prefixWriter struct {
+	p    string
+	part []byte // a line still missing its end
 }
 
-type prefixWriter struct{ p string }
-
-func (w prefixWriter) Write(b []byte) (int, error) {
-	for _, line := range strings.Split(strings.TrimRight(string(b), "\r\n"), "\n") {
-		log.Print(w.p + strings.TrimRight(line, "\r"))
+func (w *prefixWriter) Write(b []byte) (int, error) {
+	w.part = append(w.part, b...)
+	for {
+		i := bytes.IndexByte(w.part, '\n')
+		if i < 0 {
+			return len(b), nil
+		}
+		line := strings.TrimSpace(string(w.part[:i]))
+		w.part = w.part[i+1:]
+		if line == "" || strings.HasPrefix(line, "Enter command") || strings.HasPrefix(line, "Command reply") {
+			continue // ffmpeg talking back when askKeyframe types a command
+		}
+		log.Print(w.p + line)
 	}
-	return len(b), nil
 }
 
 func findFFmpeg() string {

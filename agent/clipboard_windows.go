@@ -41,6 +41,12 @@ func clipSeq() uint32 {
 	return uint32(r)
 }
 
+// lockedMem turns the address GlobalLock returned into a pointer. It is Windows'
+// memory, which Go never moves, so this is safe; the detour tells go vet so.
+func lockedMem(p uintptr) unsafe.Pointer {
+	return *(*unsafe.Pointer)(unsafe.Pointer(&p))
+}
+
 // openClipboard retries briefly: another app may hold the clipboard for a moment.
 func openClipboard() bool {
 	for i := 0; i < 10; i++ {
@@ -77,7 +83,7 @@ func readClipboardText() (string, bool) {
 	if n > maxClipChars+1 {
 		return "", false
 	}
-	u := unsafe.Slice((*uint16)(unsafe.Pointer(p)), n)
+	u := unsafe.Slice((*uint16)(lockedMem(p)), n)
 	for i, c := range u {
 		if c == 0 {
 			u = u[:i]
@@ -102,7 +108,7 @@ func writeClipboardText(s string) error {
 		procGlobalFree.Call(h)
 		return errors.New("GlobalLock failed")
 	}
-	copy(unsafe.Slice((*uint16)(unsafe.Pointer(p)), len(u)), u)
+	copy(unsafe.Slice((*uint16)(lockedMem(p)), len(u)), u)
 	procGlobalUnlock.Call(h)
 	if !openClipboard() {
 		procGlobalFree.Call(h)

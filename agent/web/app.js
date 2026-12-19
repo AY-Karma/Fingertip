@@ -31,25 +31,35 @@ const pairKey = (() => {
 })();
 
 // ---------- status chip ----------
-let statusText = '', warnText = '';
+let statusText = '', flashText = '', warnText = '', shownStatus = '', flashTimer = 0;
 function setStatus(t) { statusText = t; renderStatus(); }
+// flash shows a short note over the status, which is still there when it ends.
+function flash(t) {
+  flashText = t; renderStatus();
+  clearTimeout(flashTimer); flashTimer = setTimeout(() => { flashText = ''; renderStatus(); }, 1200);
+}
 function renderStatus() {
   // A weak-Wi-Fi warning shows only as a small yellow dot in the corner.
   const reduced = S.rate && S.rate.kbps < S.rate.top; // the PC lowered quality for the Wi-Fi
-  const dot = !statusText && (!!warnText || reduced);
-  statusEl.hidden = !statusText && !dot;
-  statusEl.textContent = dot ? '' : statusText;
-  statusEl.setAttribute('aria-label', dot ? warnText || 'Wi-Fi is limiting quality' : '');
+  const text = flashText || statusText, dot = !text && (!!warnText || reduced);
+  const label = dot ? warnText || 'Wi-Fi is limiting quality' : '';
+  if (text + '|' + label === shownStatus) return; // runs every second, rarely changes
+  shownStatus = text + '|' + label;
+  statusEl.hidden = !text && !dot;
+  statusEl.textContent = text;
+  statusEl.setAttribute('aria-label', label);
   statusEl.classList.toggle('dot', dot);
 }
 
 // ---------- connection ----------
 let appBuild = null; // the PC's app version this page was loaded with
-let pc = null, dc = null, retry = 0, retryTimer = 0, pingTimer = 0, statsTimer = 0, wakeLock = null, sessionId = '';
-const S = { rtt: null, rttMax: 0, offset: null, bestRtt: Infinity, rate: null, stuck: 0 };
+let pc = null, dc = null, retry = 0, retryTimer = 0, pingTimer = 0, statsTimer = 0, wakeLock = null, sessionId = '', offerReq = null;
+const S = { rtt: 0, rttMax: 0, rate: null, stuck: 0 };
 
-function send(o) { if (dc && dc.readyState === 'open') dc.send(JSON.stringify(o)); }
+const isOpen = () => !!dc && dc.readyState === 'open';
+function send(o) { if (isOpen()) dc.send(JSON.stringify(o)); }
 
+const OFFER_MS = 8000;
 async function connect() {
   clearTimeout(retryTimer);
   teardown();
@@ -74,9 +84,7 @@ async function connect() {
     else if (m.t === 'clip') clipFromPC(m);
     else if (m.t === 'rate') { S.rate = m; renderStatus(); }
     else if (m.t === 'pong') {
-      const rtt = now() - m.t0;
-      S.rtt = rtt; S.rttMax = Math.max(S.rttMax || 0, rtt);
-      if (rtt <= S.bestRtt) { S.bestRtt = rtt; S.offset = m.host - (m.t0 + rtt / 2); }
+      S.rtt = now() - m.t0; S.rttMax = Math.max(S.rttMax, S.rtt);
     }
   };
   myPc.ontrack = (e) => {
@@ -84,33 +92,39 @@ async function connect() {
     try { if ('playoutDelayHint' in r) r.playoutDelayHint = 0; } catch {}
     try { if ('jitterBufferTarget' in r) r.jitterBufferTarget = 0; } catch {}
     video.srcObject = e.streams[0] || new MediaStream([e.track]);
-    video.play().catch(() => {});
+    startVideo();
   };
   myPc.onconnectionstatechange = () => {
     if (myPc !== pc) return;
     const st = myPc.connectionState;
-    if (st === 'connected') { retry = 0; setStatus(''); keepAwake(); }
+    if (st === 'connected') { clearTimeout(retryTimer); retry = 0; setStatus(''); keepAwake(); }
     if (st === 'failed' || st === 'disconnected' || st === 'closed') scheduleRetry();
   };
   try {
     await myPc.setLocalDescription(await myPc.createOffer());
     // The PC is on the same Wi-Fi, so the phone's own local address is all it
     // needs. Go as soon as one is known instead of waiting for every network
-    // (cellular too) to finish.
+    // (cellular too) to finish. The PC finds any other address by itself when
+    // the phone's first packet arrives.
     await new Promise((res) => {
       if (myPc.iceGatheringState === 'complete') return res();
       myPc.addEventListener('icegatheringstatechange', () => myPc.iceGatheringState === 'complete' && res());
-      myPc.addEventListener('icecandidate', (e) => e.candidate && setTimeout(res, 150));
+      myPc.addEventListener('icecandidate', (e) => e.candidate && res());
       setTimeout(res, 1500);
     });
+    if (myPc !== pc) return; // left, or connecting again, in the meantime
+    // Without a limit, a request to a sleeping PC can hang for a minute.
+    const req = offerReq = new AbortController();
+    setTimeout(() => req.abort(), OFFER_MS);
     const r = await fetch('/offer', {
-      method: 'POST',
+      method: 'POST', signal: req.signal,
       headers: { 'Content-Type': 'application/json', 'X-Pair-Key': pairKey },
       body: JSON.stringify(myPc.localDescription),
     });
-    if (r.status === 401) { setStatus('This phone is not paired. Scan the QR code shown on your PC.'); return; }
-    if (!r.ok) throw new Error('PC said ' + r.status);
+    const problem = r.ok ? '' : (await r.text()).trim();
     if (myPc !== pc) return;
+    if (r.status === 401) { setStatus('This phone is not paired. Scan the QR code shown on your PC.'); return; }
+    if (problem) { setStatus('Your PC says: ' + problem); scheduleRetry(); return; }
     sessionId = r.headers.get('X-Session') || '';
     // The PC was restarted with a newer phone app: load it.
     const build = r.headers.get('X-Build');
@@ -140,9 +154,10 @@ function teardown(leaving = false) {
     try { navigator.sendBeacon(`/bye?k=${encodeURIComponent(pairKey)}&s=${sessionId}`); } catch {}
   }
   sessionId = '';
+  if (offerReq) offerReq.abort();
   if (pc) { const old = pc; pc = null; try { old.close(); } catch {} }
   dc = null;
-  S.bestRtt = Infinity; S.offset = null; S.rate = null; S.stuck = 0; prevStats = null;
+  S.rtt = S.rttMax = 0; S.rate = null; S.stuck = 0; prevStats = null;
 }
 
 const now = () => performance.timeOrigin + performance.now();
@@ -164,11 +179,14 @@ addEventListener('pageshow', comeBack);
 // ---------- connection quality + stats ----------
 // Once a second the phone tells the PC what it actually received. The PC uses
 // it to lower the bitrate when the Wi-Fi struggles and raise it when it clears.
-let prevStats = null;
+let prevStats = null, shownStats = '';
+function showStatsBox(on) { if (statsEl.hidden === on) statsEl.hidden = !on; }
 async function report() {
-  if (!pc || pc.connectionState !== 'connected') { warnText = ''; renderStatus(); statsEl.hidden = true; return; }
+  if (!pc || pc.connectionState !== 'connected') { warnText = ''; renderStatus(); showStatsBox(false); return; }
+  const myPc = pc, stats = await myPc.getStats();
+  if (myPc !== pc) return; // left or reconnected meanwhile
   let inb = null, pair = null;
-  (await pc.getStats()).forEach((s) => {
+  stats.forEach((s) => {
     if (s.type === 'inbound-rtp' && s.kind === 'video') inb = s;
     if (s.type === 'candidate-pair' && (s.nominated || s.selected) && s.state === 'succeeded') pair = s;
   });
@@ -179,7 +197,7 @@ async function report() {
   if (dt <= 0) return;
   const d = (k) => Math.max(0, (inb[k] || 0) - (p[k] || 0));
   const recv = d('packetsReceived'), lost = d('packetsLost');
-  const lossPct = recv + lost ? (100 * lost) / (recv + lost) : 0;
+  const lossPct = recv + lost >= 30 ? (100 * lost) / (recv + lost) : 0; // a nearly still screen sends too few to judge
   const decoded = d('framesDecoded'), fps = decoded / dt;
   const mbps = (d('bytesReceived') * 8) / dt / 1e6;
   const de = d('jitterBufferEmittedCount');
@@ -193,14 +211,14 @@ async function report() {
   const weak = lossPct > 2 || rtt > 40 || jb > 90;
   warnText = weak ? 'Weak Wi-Fi: keep your phone on the 5 GHz network' : '';
   renderStatus();
-  statsEl.hidden = !cfg.stats;
+  showStatsBox(cfg.stats);
   if (cfg.stats) {
-    const r = S.rate;
-    statsEl.textContent =
+    const r = S.rate, text =
       `${inb.frameWidth}x${inb.frameHeight}  ${fps.toFixed(0)} fps  ${mbps.toFixed(1)} Mbit/s\n` +
       `buffer ${jb.toFixed(0)} ms  rtt ${rtt.toFixed(0)} ms  loss ${lossPct.toFixed(1)}%\n` +
       (r ? `quality ${(r.kbps / 1000).toFixed(1)}/${(r.top / 1000).toFixed(0)} Mbit/s @ ${r.fps}\n` : '') +
       `zoom ${view.z.toFixed(2)}×  mode ${cfg.mode}`;
+    if (text !== shownStats) statsEl.textContent = shownStats = text;
   }
 }
 
@@ -215,10 +233,12 @@ function safeInsets() {
   const s = getComputedStyle(safeProbe), n = (v) => parseFloat(v) || 0;
   return { t: n(s.paddingTop), r: n(s.paddingRight), b: n(s.paddingBottom), l: n(s.paddingLeft) };
 }
+const btnFit = $('btnFit');
 const EDGE_SNAP = 6; // points: a touch this close to (or past) the picture's edge hits the PC's edge pixel
 const view = {
-  z: 1, px: 0, py: 0, cw: 0, ch: 0, cx: 0.5, cy: 0.5,
+  z: 1, px: 0, py: 0, cw: 0, ch: 0,
   ax: 0, ay: 0, aw: 1, ah: 1, // the safe area the picture lives in
+  shown: '',                  // the transform on screen now
   layout() {
     const vw = video.videoWidth || 16, vh = video.videoHeight || 9;
     const W = innerWidth, H = innerHeight, ins = safeInsets();
@@ -236,8 +256,11 @@ const view = {
     this.py = h <= this.ah ? this.ay + (this.ah - h) / 2 : Math.min(this.ay, Math.max(this.ay + this.ah - h, this.py));
   },
   apply() {
-    video.style.transform = `translate(${this.px}px, ${this.py}px) scale(${this.z})`;
-    $('btnFit').hidden = this.z <= 1.01;
+    const t = `translate(${this.px}px, ${this.py}px) scale(${this.z})`;
+    if (t === this.shown) return; // e.g. the cursor moved but the view didn't have to
+    video.style.transform = this.shown = t;
+    const fit = this.z <= 1.01;
+    if (btnFit.hidden !== fit) btnFit.hidden = fit;
   },
   // screen point -> 0..1 on the PC screen. Touches on the black bars, or just
   // inside the picture's edge, land exactly on the edge (taskbar, close button,
@@ -257,7 +280,6 @@ const view = {
   },
   // keep the PC cursor in view while zoomed in
   follow(x, y) {
-    this.cx = x; this.cy = y;
     // Only in Trackpad mode. In Touch mode and Zoom mode you point at the picture
     // yourself, and moving it under your finger sends taps and drags astray.
     if (this.z <= 1.01 || gesture.pinching || zoomMode || cfg.mode === 'touch') return;
@@ -270,25 +292,41 @@ const view = {
   },
   reset() { this.z = 1; this.clamp(); this.apply(); },
 };
+// iOS in Low Power Mode refuses to start video without a tap, even muted. Show
+// our own start button then: the touch surface covers the one iOS draws.
+const tapStart = $('tapStart');
+function startVideo() {
+  video.play().then(() => { tapStart.hidden = true; }, (err) => {
+    if (err.name === 'NotAllowedError') tapStart.hidden = false;
+  });
+}
+tapStart.onclick = startVideo;
+video.addEventListener('playing', () => { tapStart.hidden = true; });
 video.addEventListener('loadedmetadata', () => view.layout());
 video.addEventListener('resize', () => view.layout());
 addEventListener('resize', () => view.layout());
 
-// ---------- pointer output (batched once per frame) ----------
+// ---------- pointer output ----------
+// The first move in a screen frame goes out at once. Any more in the same frame
+// go together at its end.
 const out = {
   mx: 0, my: 0, wx: 0, wy: 0, raf: 0,
   move(dx, dy) { this.mx += dx; this.my += dy; this.kick(); },
   wheel(dx, dy) { this.wx += dx; this.wy += dy; this.kick(); },
-  kick() { if (!this.raf) this.raf = requestAnimationFrame(() => this.flush()); },
+  kick() {
+    if (this.raf) return;
+    this.flush();
+    this.raf = requestAnimationFrame(() => { this.raf = 0; this.flush(); });
+  },
   flush() {
-    this.raf = 0;
     const ix = Math.trunc(this.mx), iy = Math.trunc(this.my);
     if (ix || iy) { send({ t: 'mv', dx: ix, dy: iy }); this.mx -= ix; this.my -= iy; }
     const wx = Math.trunc(this.wx), wy = Math.trunc(this.wy);
     if (wx || wy) { send({ t: 'wh', dx: wx, dy: wy }); this.wx -= wx; this.wy -= wy; }
   },
 };
-function click(b) { send({ t: 'btn', b, d: true }); send({ t: 'btn', b, d: false }); }
+function button(b, d) { out.flush(); send({ t: 'btn', b, d }); } // flush: press and let go where the pointer ended up
+function click(b) { button(b, true); button(b, false); }
 function absAt(x, y) { const [nx, ny] = view.toPC(x, y); send({ t: 'abs', x: nx, y: ny }); }
 
 // ---------- gestures ----------
@@ -297,8 +335,6 @@ const gesture = {
   kind: null,        // 'one' | 'two' | 'three' | 'done' (ignore until all fingers lift)
   pinching: false,
 };
-let flashTimer = 0;
-function flash(t) { setStatus(t); clearTimeout(flashTimer); flashTimer = setTimeout(() => statusText === t && setStatus(''), 1200); }
 let g = {};          // per-gesture scratch
 let momentum = 0;
 
@@ -357,10 +393,10 @@ surface.addEventListener('touchstart', (e) => {
     g.hold = setTimeout(() => {
       if (g !== mine || g.moved || gesture.kind !== 'one') return;
       if (cfg.mode === 'touch') { absAt(g.x0, g.y0); click('r'); gesture.kind = 'done'; } // hold = right-click
-      else { g.dragging = true; send({ t: 'btn', b: 'l', d: true }); flash('Dragging: lift to drop'); } // hold = grab
+      else { g.dragging = true; button('l', true); flash('Dragging: lift to drop'); } // hold = grab
     }, HOLD_MS);
   } else if (p.length === 2 && (gesture.kind === 'one' || !gesture.kind)) {
-    if (gesture.kind === 'one') { clearTimeout(g.hold); if (g.dragging) send({ t: 'btn', b: 'l', d: false }); }
+    if (gesture.kind === 'one') { clearTimeout(g.hold); if (g.dragging) button('l', false); }
     gesture.kind = 'two';
     const m = mid(p[0], p[1]);
     g = { t0: t, d0: dist(p[0], p[1]), m0: m, lm: m, lt: t, moved: false, mode: null,
@@ -385,7 +421,7 @@ surface.addEventListener('touchmove', (e) => {
       const gain = (cfg.sens * (1 + 1.6 * Math.min(2.5, Math.max(0, speed - 0.15)))) / Math.sqrt(view.z);
       out.move(dx * gain, dy * gain);
     } else {
-      if (!g.dragging) { g.dragging = true; absAt(g.x0, g.y0); send({ t: 'btn', b: 'l', d: true }); }
+      if (!g.dragging) { g.dragging = true; absAt(g.x0, g.y0); button('l', true); }
       absAt(p[0].x, p[0].y);
     }
   } else if (gesture.kind === 'two' && p.length === 2) {
@@ -418,7 +454,7 @@ function onEnd(e) {
   gesture.kind = null; gesture.pinching = false;
   if (kind === 'one') {
     clearTimeout(g.hold);
-    if (g.dragging) { send({ t: 'btn', b: 'l', d: false }); return; }
+    if (g.dragging) { button('l', false); return; }
     if (!g.moved && t - g.t0 < (cfg.mode === 'touch' ? HOLD_MS : TAP_MS)) {
       if (cfg.mode === 'touch') absAt(g.x0, g.y0);
       click('l');
@@ -438,7 +474,7 @@ function onCancel(e) {
   if (e.touches.length > 0) return;
   const kind = gesture.kind;
   gesture.kind = null; gesture.pinching = false;
-  if (kind === 'one') { clearTimeout(g.hold); if (g.dragging) send({ t: 'btn', b: 'l', d: false }); }
+  if (kind === 'one') { clearTimeout(g.hold); if (g.dragging) button('l', false); }
 }
 surface.addEventListener('touchend', onEnd, { passive: false });
 surface.addEventListener('touchcancel', onCancel, { passive: false });
@@ -589,6 +625,7 @@ document.addEventListener('touchend', () => {
 // iPhone -> PC: a page can't read the clipboard on its own over http, so you
 // paste into a box and it's sent to the PC clipboard (and pasted there).
 const pasteSheet = $('pasteSheet'), pasteBox = $('pasteBox');
+const CLIP_MAX = 200000; // characters; the PC drops anything longer
 let clipOutId = 0;
 function openPaste() {
   pasteBox.value = '';
@@ -598,8 +635,11 @@ function openPaste() {
 function closePaste() { pasteSheet.hidden = true; pasteBox.blur(); bumpToolbar(); }
 function sendClipToPC(text) {
   if (!text) return;
-  const CH = 4000, n = Math.ceil(text.length / CH), id = ++clipOutId, paste = $('pasteAuto').checked;
-  for (let i = 0; i < n; i++) send({ t: 'clip', id, i, n, s: text.slice(i * CH, (i + 1) * CH), paste });
+  if (!isOpen()) return flash('Not sent: not connected to your PC');
+  const chars = Array.from(text); // whole characters, so a cut never lands inside an emoji
+  if (chars.length > CLIP_MAX) return flash('Not sent: too long');
+  const CH = 4000, n = Math.ceil(chars.length / CH), id = ++clipOutId, paste = $('pasteAuto').checked;
+  for (let i = 0; i < n; i++) send({ t: 'clip', id, i, n, s: chars.slice(i * CH, (i + 1) * CH).join(''), paste });
   flash(paste ? 'Pasted on PC' : 'Copied to PC clipboard');
 }
 pasteBox.addEventListener('paste', (e) => {
@@ -638,7 +678,7 @@ document.querySelectorAll('[data-mode]').forEach((b) => (b.onclick = () => setMo
 $('btnKbd').addEventListener('pointerdown', (e) => { if (kbdOpen) e.preventDefault(); });
 $('btnKbd').onclick = toggleKeyboard;
 $('btnKeys').onclick = () => showKeys($('keys').hidden);
-$('btnFit').onclick = () => view.reset();
+btnFit.onclick = () => view.reset();
 $('btnZoom').onclick = () => setZoomMode(!zoomMode);
 // Park the ••• handle in the black bar beside the picture (landscape) so it
 // doesn't cover the PC's system tray and clock in the bottom-right corner.
@@ -679,5 +719,5 @@ sheet.addEventListener('click', (e) => { if (e.target === sheet) { sheet.hidden 
 
 setMode(cfg.mode);
 view.layout();
-connect();
+comeBack(); // connects, unless the page was opened in the background
 bumpToolbar();
