@@ -15,6 +15,7 @@ const cfg = {
   sens: store.get('sens', 2.2),
   scroll: store.get('scroll', 1.5),
   stats: store.get('stats', false),
+  screen: store.get('screen', true), // false: input only, the PC sends no picture
 };
 
 // ---------- pairing key ----------
@@ -40,7 +41,7 @@ function flash(t) {
 }
 function renderStatus() {
   // A weak-Wi-Fi warning shows only as a small yellow dot in the corner.
-  const reduced = S.rate && S.rate.kbps < S.rate.top; // the PC lowered quality for the Wi-Fi
+  const reduced = cfg.screen && S.rate && S.rate.kbps < S.rate.top / 2; // the PC lowered quality a lot for the Wi-Fi
   const text = flashText || statusText, dot = !text && (!!warnText || reduced);
   const label = dot ? warnText || 'Wi-Fi is limiting quality' : '';
   if (text + '|' + label === shownStatus) return; // runs every second, rarely changes
@@ -53,11 +54,17 @@ function renderStatus() {
 
 // ---------- connection ----------
 let appBuild = null; // the PC's app version this page was loaded with
-let pc = null, dc = null, retry = 0, retryTimer = 0, pingTimer = 0, statsTimer = 0, wakeLock = null, sessionId = '', offerReq = null;
-const S = { rtt: 0, rttMax: 0, rate: null, stuck: 0, since: 0 };
+let pc = null, dc = null, ptrDc = null, retry = 0, retryTimer = 0, pingTimer = 0, statsTimer = 0, wakeLock = null, sessionId = '', offerReq = null;
+const S = { rtt: 0, rttMax: 0, pings: [], weak: 0, // pings: when the unanswered ones went out
+  rate: null, stuck: 0, since: 0 };
 
 const isOpen = () => !!dc && dc.readyState === 'open';
-function send(o) { if (isOpen()) dc.send(JSON.stringify(o)); }
+const ACTS = new Set(['btn', 'key', 'combo', 'txt']); // the PC makes later moves wait for these
+function send(o) {
+  if (!isOpen()) return;
+  dc.send(JSON.stringify(o));
+  if (ACTS.has(o.t)) out.acts++;
+}
 
 const OFFER_MS = 8000;
 async function connect() {
@@ -74,7 +81,9 @@ async function connect() {
     if (caps.length && tr.setCodecPreferences) tr.setCodecPreferences(caps);
   } catch {}
   dc = myPc.createDataChannel('ctl', { ordered: true });
+  ptrDc = myPc.createDataChannel('ptr', { ordered: false, maxRetransmits: 0 }); // never waits for a lost packet
   dc.onopen = () => {
+    send({ t: 'screen', d: cfg.screen }); // in case it was switched while connecting
     ping(); pingTimer = setInterval(ping, 500);
     clearInterval(statsTimer); statsTimer = setInterval(report, 1000);
   };
@@ -84,9 +93,10 @@ async function connect() {
     else if (m.t === 'clip') clipFromPC(m);
     else if (m.t === 'rate') { S.rate = m; renderStatus(); }
     else if (m.t === 'pong') {
-      S.rtt = now() - m.t0; S.rttMax = Math.max(S.rttMax, S.rtt);
+      S.rtt = now() - m.t0; S.pings = S.pings.filter((t) => t > m.t0); S.rttMax = Math.max(S.rttMax, S.rtt);
     }
   };
+  ptrDc.onmessage = dc.onmessage; // answers to pings
   myPc.ontrack = (e) => {
     const r = e.receiver;
     try { if ('playoutDelayHint' in r) r.playoutDelayHint = 0; } catch {}
@@ -118,7 +128,7 @@ async function connect() {
     setTimeout(() => req.abort(), OFFER_MS);
     const r = await fetch('/offer', {
       method: 'POST', signal: req.signal,
-      headers: { 'Content-Type': 'application/json', 'X-Pair-Key': pairKey },
+      headers: { 'Content-Type': 'application/json', 'X-Pair-Key': pairKey, 'X-Screen': cfg.screen ? 'on' : 'off' },
       body: JSON.stringify(myPc.localDescription),
     });
     const problem = r.ok ? '' : (await r.text()).trim();
@@ -156,12 +166,32 @@ function teardown(leaving = false) {
   sessionId = '';
   if (offerReq) offerReq.abort();
   if (pc) { const old = pc; pc = null; try { old.close(); } catch {} }
-  dc = null;
-  S.rtt = S.rttMax = S.since = 0; S.rate = null; S.stuck = 0; prevStats = null; speeds.length = 0;
+  dc = ptrDc = null; out.reset();
+  S.rtt = S.rttMax = S.weak = S.since = 0; S.pings = []; S.rate = null; S.stuck = 0; prevStats = null; speeds.length = 0;
 }
 
 const now = () => performance.timeOrigin + performance.now();
-function ping() { send({ t: 'ping', t0: now() }); }
+// Pings go over the channel that doesn't resend, so a lost packet isn't taken
+// for a slow link.
+function ping() {
+  const t0 = now(), m = { t: 'ping', t0 };
+  if (!isOpen()) return;
+  S.pings.push(t0);
+  if (ptrDc && ptrDc.readyState === 'open') ptrDc.send(JSON.stringify(m)); else send(m);
+}
+// The longest ping since last asked. On a link that just filled up the answers
+// are what's late, so two or more still missing count with their age (one alone
+// may just be lost).
+function worstRtt() {
+  const r = Math.max(S.rttMax || S.rtt, S.pings.length > 1 ? now() - S.pings[0] : 0);
+  S.rttMax = 0;
+  return r;
+}
+// The yellow dot needs two bad seconds in a row: Wi-Fi has short spikes.
+function warnWeak(bad) {
+  S.weak = bad ? S.weak + 1 : 0;
+  warnText = S.weak >= 2 ? 'Weak Wi-Fi: move closer to the router, or try its other band (2.4 or 5 GHz)' : '';
+}
 
 async function keepAwake() {
   try { if ('wakeLock' in navigator && !wakeLock) { wakeLock = await navigator.wakeLock.request('screen'); wakeLock.onrelease = () => (wakeLock = null); } } catch {}
@@ -184,8 +214,9 @@ const speeds = []; // Mbit/s for each of the last 30 seconds, for the stats grap
 function showStatsBox(on) { if (statsEl.hidden === on) statsEl.hidden = !on; }
 async function report() {
   if (!pc || pc.connectionState !== 'connected') { warnText = ''; renderStatus(); showStatsBox(false); return; }
+  if (!cfg.screen) { warnWeak(worstRtt() > 80); prevStats = null; renderStatus(); showStatsBox(false); return; } // no picture to measure
   const myPc = pc, stats = await myPc.getStats();
-  if (myPc !== pc) return; // left or reconnected meanwhile
+  if (myPc !== pc || !cfg.screen) return; // left, reconnected or screen off meanwhile
   let inb = null, pair = null;
   stats.forEach((s) => {
     if (s.type === 'inbound-rtp' && s.kind === 'video') inb = s;
@@ -204,13 +235,12 @@ async function report() {
   const de = d('jitterBufferEmittedCount');
   const jb = de > 0 ? (d('jitterBufferDelay') / de) * 1000 : 0;
   const iceRtt = pair && pair.currentRoundTripTime != null ? pair.currentRoundTripTime * 1000 : null;
-  const rtt = S.rttMax || S.rtt || iceRtt || 0; S.rttMax = 0;
+  const rtt = worstRtt() || iceRtt || 0;
   send({ t: 'q', q: { pk: recv, ls: lost, nk: d('nackCount'), jb, rtt, fz: d('freezeCount'), kbps: mbps * 1000 } });
   // Backup for a lost keyframe request: video arriving but nothing decoding.
   S.stuck = recv > 20 && decoded === 0 ? S.stuck + 1 : 0;
   if (S.stuck >= 2) { S.stuck = 0; send({ t: 'kf' }); }
-  const weak = lossPct > 2 || rtt > 40 || jb > 90;
-  warnText = weak ? 'Weak Wi-Fi: keep your phone on the 5 GHz network' : '';
+  warnWeak(lossPct > 2 || rtt > 80 || jb > 90);
   renderStatus();
   showStatsBox(cfg.stats);
   if (cfg.stats) {
@@ -319,6 +349,7 @@ const view = {
 // our own start button then: the touch surface covers the one iOS draws.
 const tapStart = $('tapStart');
 function startVideo() {
+  if (!cfg.screen) return;
   video.play().then(() => { tapStart.hidden = true; }, (err) => {
     if (err.name === 'NotAllowedError') tapStart.hidden = false;
   });
@@ -331,9 +362,12 @@ addEventListener('resize', () => view.layout());
 
 // ---------- pointer output ----------
 // The first move in a screen frame goes out at once. Any more in the same frame
-// go together at its end.
+// go together at its end. They go as totals since connecting, over a channel that
+// doesn't resend: the next message makes up for a lost one, so a lost packet
+// can't hold the pointer up. The last one is repeated in case it was the lost one.
 const out = {
   mx: 0, my: 0, wx: 0, wy: 0, raf: 0,
+  n: 0, acts: 0, tx: 0, ty: 0, tu: 0, tw: 0, again: 0, // messages, clicks and keys, totals, repeat timer
   move(dx, dy) { this.mx += dx; this.my += dy; this.kick(); },
   wheel(dx, dy) { this.wx += dx; this.wy += dy; this.kick(); },
   kick() {
@@ -343,14 +377,28 @@ const out = {
   },
   flush() {
     const ix = Math.trunc(this.mx), iy = Math.trunc(this.my);
-    if (ix || iy) { send({ t: 'mv', dx: ix, dy: iy }); this.mx -= ix; this.my -= iy; }
     const wx = Math.trunc(this.wx), wy = Math.trunc(this.wy);
-    if (wx || wy) { send({ t: 'wh', dx: wx, dy: wy }); this.wx -= wx; this.wy -= wy; }
+    if (!(ix || iy || wx || wy)) return;
+    this.mx -= ix; this.my -= iy; this.wx -= wx; this.wy -= wy;
+    if (!isOpen()) return;
+    this.tx += ix; this.ty += iy; this.tu += wx; this.tw += wy;
+    this.n++; this.post(); this.repeat(2);
   },
+  totals() { return { t: 'p', n: this.n, c: this.acts, x: this.tx, y: this.ty, u: this.tu, w: this.tw }; },
+  post() {
+    if (!ptrDc || ptrDc.readyState !== 'open') return send(this.totals());
+    if (ptrDc.bufferedAmount < 400) ptrDc.send(JSON.stringify(this.totals())); // a stalled link: skip, don't pile up
+  },
+  repeat(times) {
+    clearTimeout(this.again);
+    if (times) this.again = setTimeout(() => { this.post(); this.repeat(times - 1); }, 40);
+  },
+  settle() { this.flush(); if (this.n) send(this.totals()); }, // surely there before what comes next
+  reset() { clearTimeout(this.again); this.n = this.acts = this.tx = this.ty = this.tu = this.tw = 0; },
 };
-function button(b, d) { out.flush(); send({ t: 'btn', b, d }); } // flush: press and let go where the pointer ended up
+function button(b, d) { out.settle(); send({ t: 'btn', b, d }); } // flush: press and let go where the pointer ended up
 function click(b) { button(b, true); button(b, false); }
-function absAt(x, y) { const [nx, ny] = view.toPC(x, y); send({ t: 'abs', x: nx, y: ny }); }
+function absAt(x, y) { out.settle(); const [nx, ny] = view.toPC(x, y); send({ t: 'abs', x: nx, y: ny }); }
 
 // ---------- gestures ----------
 const TAP_MS = 250, TAP_SLOP = 8, HOLD_MS = 450;
@@ -456,6 +504,7 @@ surface.addEventListener('touchmove', (e) => {
     }
     if (g.mode) g.moved = true;
     if (g.mode === 'pinch') {
+      if (!cfg.screen) return; // no picture to zoom
       gesture.pinching = true;
       view.pinch(g.z0, g.px0, g.py0, g.m0.x, g.m0.y, m.x, m.y, d / g.d0);
     } else if (g.mode === 'scroll') {
@@ -702,6 +751,21 @@ $('btnKbd').addEventListener('pointerdown', (e) => { if (kbdOpen) e.preventDefau
 $('btnKbd').onclick = toggleKeyboard;
 $('btnKeys').onclick = () => showKeys($('keys').hidden);
 btnFit.onclick = () => view.reset();
+// Screen off: the PC stops capturing and sends no picture, so touches have the
+// Wi-Fi and the PC to themselves. Remembered, like the touch mode.
+function setScreen(on) {
+  cfg.screen = on; store.set('screen', on);
+  $('btnScreen').classList.toggle('on', on);
+  $('btnScreen').setAttribute('aria-pressed', on);
+  $('btnZoom').hidden = !on; $('screenOff').hidden = on;
+  video.style.visibility = on ? '' : 'hidden';
+  send({ t: 'screen', d: on });
+  if (on) { if (video.srcObject) startVideo(); return; }
+  if (zoomMode) setZoomMode(false);
+  tapStart.hidden = true; warnText = ''; showStatsBox(false); renderStatus();
+  view.reset();
+}
+$('btnScreen').onclick = () => setScreen(!cfg.screen);
 $('btnZoom').onclick = () => setZoomMode(!zoomMode);
 // Park the ••• handle in the black bar beside the picture (landscape) so it
 // doesn't cover the PC's system tray and clock in the bottom-right corner.
@@ -741,6 +805,7 @@ $('btnClose').onclick = () => { sheet.hidden = true; bumpToolbar(); };
 sheet.addEventListener('click', (e) => { if (e.target === sheet) { sheet.hidden = true; bumpToolbar(); } });
 
 setMode(cfg.mode);
+setScreen(cfg.screen);
 view.layout();
 comeBack(); // connects, unless the page was opened in the background
 bumpToolbar();

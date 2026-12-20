@@ -17,6 +17,7 @@
 </head>
 <body>
 <video id="video" autoplay muted playsinline disablepictureinpicture></video>
+<div id="screenOff" hidden>Screen off. Touches still control your PC.</div>
 <div id="surface"></div>
 <button id="tapStart" hidden>
   <svg viewBox="0 0 72 72" width="72" height="72" aria-hidden="true"><circle cx="36" cy="36" r="36"/><path d="M29 23v26l21-13z"/></svg>
@@ -38,6 +39,7 @@
   </div>
   <button id="btnKbd" aria-label="Keyboard">Keyboard</button>
   <button id="btnKeys" aria-label="Extra keys">Keys</button>
+  <button id="btnScreen" aria-label="Show the PC screen on the phone"><svg viewBox="0 0 20 18" width="18" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="1.5" y="1.5" width="17" height="11.5" rx="2"/><path d="M6.5 16.5h7"/></svg></button>
   <button id="btnZoom" aria-label="Zoom mode: magnify on the phone only">Zoom</button>
   <button id="btnFit" aria-label="Reset zoom" hidden>1×</button>
   <button id="btnSettings" aria-label="Settings">⚙</button>
@@ -54,6 +56,7 @@
       <b>Trackpad:</b> drag to move · tap to click · hold, then drag to grab and move things · two-finger tap to right-click · two-finger drag to scroll · pinch to zoom · three-finger tap for the keyboard.<br>
       <b>Touch:</b> tap where you want to click · drag to drag · hold to right-click.<br>
       <b>Zoom</b> button: magnify the picture on your phone only. Pinch to zoom, drag to look around, double-tap to zoom in or back out. Your PC is not touched. Tap Zoom again to control the PC.<br>
+      <b>Screen</b> button (the monitor icon): turn the picture off when you only need the trackpad and keyboard. Your PC then stops capturing and sending its screen.<br>
       <b>Clipboard:</b> text you copy on the PC is put on your phone clipboard at your next touch. To send phone text to the PC, open Keys → <b>Paste from phone</b>.
     </div>
     <p id="a2hs" class="help" hidden></p>

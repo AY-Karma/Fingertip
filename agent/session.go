@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -73,7 +74,11 @@ func newAPI() (*webrtc.API, io.Closer, error) {
 		log.Fatal(err)
 	}
 	se := webrtc.SettingEngine{}
-	udpMux, err := ice.NewMultiUDPMuxFromPort(*flagUDP, ice.UDPMuxFromPortWithNetworks(ice.NetworkTypeUDP4))
+	mn, err := newMediaNet()
+	if err != nil {
+		return nil, nil, err
+	}
+	udpMux, err := ice.NewMultiUDPMuxFromPort(*flagUDP, ice.UDPMuxFromPortWithNetworks(ice.NetworkTypeUDP4), ice.UDPMuxFromPortWithNet(mn))
 	if err != nil {
 		return nil, nil, fmt.Errorf("UDP port %d busy (is another copy running?): %w", *flagUDP, err)
 	}
@@ -120,11 +125,15 @@ func mediaSetup() (*webrtc.MediaEngine, *interceptor.Registry, error) {
 }
 
 type session struct {
-	id    int
-	pc    *webrtc.PeerConnection
-	track *webrtc.TrackLocalStaticSample
-	ff    string
-	in    *inputState
+	id           int
+	pc           *webrtc.PeerConnection
+	track        *webrtc.TrackLocalStaticSample
+	ff           string
+	in           *inputState
+	ptr          *pointerState // pointer moves (pointer.go)
+	unprioritize func()        // ends the Wi-Fi priority (wifi_windows.go); guarded by mu
+	sentBefore   int64         // bytes sent up to the last quality report; guarded by mu
+	lastReport   time.Time     // of the phone's last quality report; guarded by mu
 
 	mu     sync.Mutex
 	dc     *webrtc.DataChannel
@@ -136,6 +145,7 @@ type session struct {
 	// encoder (encoder.go); guarded by mu
 	live, next *encoder // streaming now / starting up to replace it
 	wantCfg    encCfg
+	screenOff  bool // the phone wants input only, no picture (setScreen)
 	lastSwitch time.Time
 	failures   []time.Time
 	keyframes  int
@@ -221,9 +231,15 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 	}
 	curMu.Lock()
 	nextID++
-	s := &session{id: nextID, pc: pc, track: track, ff: ff, in: &inputState{}, ladder: buildLadder(), offerAt: time.Now()}
-	s.rc = rateCtl{idx: min(startRung(), len(s.ladder)-1), upWait: 6}
+	s := &session{id: nextID, pc: pc, track: track, ff: ff, in: &inputState{}, ptr: &pointerState{move: moveRelative, scroll: wheel}, ladder: buildLadder(), offerAt: time.Now()}
+	link := 0.0
+	if a, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok {
+		link = linkMbps(a.IP)
+	}
+	s.rc = rateCtl{idx: max(min(startRung(), len(s.ladder)-1), linkRung(s.ladder, link)), upWait: 6}
 	s.wantCfg = s.ladder[s.rc.idx]
+	log.Printf("[s%d] the PC's link sends at %.0f Mbit/s", s.id, link)
+	s.screenOff = r.Header.Get("X-Screen") == "off"
 	old := cur
 	cur = s
 	curMu.Unlock()
@@ -252,6 +268,7 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 		log.Printf("[s%d] %s", s.id, st)
 		switch st {
 		case webrtc.PeerConnectionStateConnected:
+			go s.prioritize()
 			go s.markConnected()
 			go s.cursorLoop()
 			go s.clipLoop()
@@ -260,6 +277,10 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 		}
 	})
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
+		if dc.Label() == "ptr" {
+			dc.OnMessage(func(m webrtc.DataChannelMessage) { s.handleCtl(dc, m.Data) })
+			return
+		}
 		if dc.Label() != "ctl" {
 			return
 		}
@@ -312,6 +333,9 @@ type ctlMsg struct {
 	S    string   `json:"s"`
 	Mods []uint16 `json:"mods"`
 	T0   float64  `json:"t0"`
+	U    float64  `json:"u"` // "p": scroll totals; X and Y are the move totals, N counts messages
+	W    float64  `json:"w"`
+	C    int      `json:"c"`  // "p": clicks and keys sent before it
 	Q    quality  `json:"q"`  // "q": connection report
 	ID   int      `json:"id"` // "clip": transfer id, chunk index, chunk count
 	I    int      `json:"i"`
@@ -328,20 +352,22 @@ func (s *session) handleCtl(dc *webrtc.DataChannel, data []byte) {
 	case "ping":
 		b, _ := json.Marshal(map[string]any{"t": "pong", "t0": m.T0, "host": float64(time.Now().UnixMicro()) / 1000})
 		dc.SendText(string(b))
+	case "p": // pointer and scroll totals (trackpad mode); see pointer.go
+		s.ptr.update(m)
 	case "mv": // relative move in screen pixels (trackpad mode)
 		moveRelative(int32(m.DX), int32(m.DY))
 	case "abs": // absolute position, 0..1 over the captured monitor (touch mode)
 		moveAbsolute(m.X, m.Y)
 	case "btn":
-		s.in.button(m.B, m.D)
+		s.ptr.act(func() { s.in.button(m.B, m.D) })
 	case "wh": // scroll; positive DY = wheel up, positive DX = right
 		wheel(int32(m.DX), int32(m.DY))
 	case "key": // one key down or up
-		s.in.key(m.VK, m.D)
+		s.ptr.act(func() { s.in.key(m.VK, m.D) })
 	case "combo": // press mods + key (or the key for character S), release all
-		s.in.combo(m.Mods, m.VK, m.S)
+		s.ptr.act(func() { s.in.combo(m.Mods, m.VK, m.S) })
 	case "txt":
-		typeText(m.S)
+		s.ptr.act(func() { typeText(m.S) })
 	case "release":
 		s.in.releaseAll()
 	case "bye": // the app went to the background or closed: stop capturing now
@@ -350,6 +376,8 @@ func (s *session) handleCtl(dc *webrtc.DataChannel, data []byte) {
 		s.onQuality(m.Q)
 	case "kf": // the phone's picture is stuck
 		s.requestKeyframe("phone picture stuck")
+	case "screen": // picture on or off; input works either way
+		s.setScreen(m.D)
 	case "clip": // phone clipboard -> PC clipboard
 		s.onClipChunk(m)
 	}
@@ -362,12 +390,12 @@ func (s *session) cursorLoop() {
 	defer t.Stop()
 	for range t.C {
 		s.mu.Lock()
-		closed, dc := s.closed, s.dc
+		closed, off, dc := s.closed, s.screenOff, s.dc
 		s.mu.Unlock()
 		if closed {
 			return
 		}
-		if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
+		if off || dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
 			continue
 		}
 		x, y, ok := cursorNorm()
@@ -387,7 +415,7 @@ func (s *session) close(why string) {
 	}
 	s.closed = true
 	encs := []*encoder{s.live, s.next}
-	rung := s.rc.idx
+	rung, unprioritize := s.rc.idx, s.unprioritize
 	s.mu.Unlock()
 	log.Printf("[s%d] closing (%s)", s.id, why)
 	s.in.releaseAll() // never leave a key or mouse button stuck down
@@ -395,6 +423,9 @@ func (s *session) close(why string) {
 		if e != nil && e.cmd.Process != nil {
 			e.cmd.Process.Kill()
 		}
+	}
+	if unprioritize != nil {
+		unprioritize()
 	}
 	s.pc.Close()
 	s.in.releaseAll() // a press may have arrived in between

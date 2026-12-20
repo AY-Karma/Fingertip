@@ -45,6 +45,58 @@ func TestLossStepsDown(t *testing.T) {
 	}
 }
 
+// 2.4 GHz: pings jump now and then without us filling the link.
+func TestSpikesOnLightTrafficKeepQuality(t *testing.T) {
+	ladder := []encCfg{{20000, 60}, {14000, 60}, {10000, 60}, {7000, 60}}
+	rc := rateCtl{upWait: 6}
+	now := time.Now()
+	for i := range 60 {
+		q := quality{Pk: 120, Jb: 30, Rtt: 4, Kbps: 900, Sent: 900}
+		if i%5 == 0 {
+			q.Rtt, q.Jb, q.Fz = 210, 260, 1
+		}
+		rc.update(q, ladder, false, now.Add(time.Duration(i)*time.Second))
+	}
+	if rc.idx != 0 {
+		t.Fatalf("stepped down to %d over delays it didn't cause", rc.idx)
+	}
+}
+
+// A single spike in the middle of scrolling: everything still arrives.
+func TestOneSpikeKeepsQuality(t *testing.T) {
+	ladder := []encCfg{{20000, 60}, {14000, 60}, {10000, 60}}
+	rc := rateCtl{upWait: 6}
+	now := time.Now()
+	for i := range 30 {
+		q := quality{Pk: 900, Jb: 30, Rtt: 4, Kbps: 9000, Sent: 9200}
+		if i%6 == 3 {
+			q.Rtt = 200
+		}
+		rc.update(q, ladder, false, now.Add(time.Duration(i)*time.Second))
+	}
+	if rc.idx != 0 {
+		t.Fatalf("stepped down to %d over single spikes", rc.idx)
+	}
+}
+
+func TestFullLinkDropsBelowItAtOnce(t *testing.T) {
+	ladder := []encCfg{{20000, 60}, {14000, 60}, {10000, 60}, {7000, 60}, {5000, 60}, {3600, 60}}
+	rc := rateCtl{upWait: 6, rtts: []float64{4}}
+	rc.update(quality{Pk: 700, Jb: 300, Rtt: 300, Kbps: 6500, Sent: 19000}, ladder, false, time.Now())
+	if rc.idx != 4 {
+		t.Fatalf("on step %d after one bad second, want 4 (5 Mbit/s on a link that carries 6.5)", rc.idx)
+	}
+}
+
+func TestStartFitsTheLink(t *testing.T) {
+	ladder := []encCfg{{20000, 60}, {14000, 60}, {10000, 60}, {7000, 60}, {5000, 60}, {3600, 60}}
+	for mbps, want := range map[float64]int{0: 0, 1000: 0, 866: 0, 287: 1, 144: 3, 8.5: 4} {
+		if got := linkRung(ladder, mbps); got != want {
+			t.Errorf("link %v Mbit/s: step %d, want %d", mbps, got, want)
+		}
+	}
+}
+
 // Typing uses little data; quality must still climb back after a bad spell.
 func TestLightTrafficStepsBackUp(t *testing.T) {
 	ladder := []encCfg{{20000, 60}, {14000, 60}}

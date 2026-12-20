@@ -6,7 +6,7 @@ _Last updated 2026-12-19._ Read this first when you pick up the project.
 The user's iPhone controls this Windows 11 laptop (Lenovo Legion 82JU, RTX 3060 Laptop GPU) over home Wi-Fi. The laptop screen is mirrored on the phone and touches act on the laptop. General desktop use, **1440p only** (don't propose lower-resolution tests). The user has **no Mac**, so there's no native iOS app. The phone side is a Safari home-screen web app.
 
 ## Decisions settled
-- **Phase 0 (prototype on branch `prototype/phase0-latency`, verdict in `docs/phase0-latency-verdict.md`):** Safari + WebRTC gives **~65 ms median glass-to-glass at 1440p60**, with 0 loss and 0 freezes on 5 GHz. On 2.4 GHz it was ~170 ms plus freezes. **The phone must be on 5 GHz.**
+- **Phase 0 (prototype on branch `prototype/phase0-latency`, verdict in `docs/phase0-latency-verdict.md`):** Safari + WebRTC gives **~65 ms median glass-to-glass at 1440p60**, with 0 loss and 0 freezes on 5 GHz. On 2.4 GHz it was ~170 ms plus freezes. (Superseded 2026-12-20: 2.4 GHz is a first-class target, see below.)
 - **Stack:**
   - Go agent (`agent/`) using Pion WebRTC.
   - FFmpeg `ddagrab` → `h264_nvenc`: p1/ull, baseline, quality-targeted VBR (`-cq`, `-bitrate` is the ceiling), VBV of one frame, no intra refresh unless `-gop` is set, `dup_frames=0` (a still screen sends nothing). FLV pipe framing, which avoids the extra frame of delay `h264reader` adds.
@@ -74,6 +74,14 @@ The user's iPhone controls this Windows 11 laptop (Lenovo Legion 82JU, RTX 3060 
   - **Phone:** the first move in a screen frame goes out at once, pending moves go before a button press, and a request to a sleeping PC gives up after 8 s. **Keep the 150 ms wait before the offer:** without it the iPhone's one test took 2 s to connect (about 40 earlier connections took under 1 s).
   - **Autostart ran below normal priority** (the task scheduler's default, 7), so a busy PC could make the picture stutter. It's 4, normal, now. `run.ps1` also builds next to the running copy, so a failed build doesn't leave the user without one.
   - **Known cost:** frame sizes vary more now, so in constant motion the browser buffers more: 20–26 ms against 12–14 (Edge, simulated 120 Mbit/s). **Next to try on the iPhone:** WebRTC's playout-delay header at 20 ms, which brought it to 11 ms in the same test, with about 1% fewer frames at 1% loss. Not added yet.
+- **First picture on a still screen:** Windows gives a new capture no frame until something on the screen changes, so an iPhone once waited 4.9 s. `nudgeUntilFirstFrame` moves the mouse 1 px and back until the first frame is there. This also covers quality steps and keyframes on a still screen.
+- **Screen on/off** (the monitor button in the toolbar, remembered on the phone): off kills FFmpeg and the cursor feed (`setScreen`), while input, keys and clipboard keep working. The `X-Screen: off` header on `/offer` keeps capture from starting at all on a reconnect. Check it with `probe -screen`. Not tried on the iPhone yet.
+- **Pointer without waiting** (`pointer.go`, `out` in `app.js`): moves and scrolling go as running totals over a second data channel, `ptr` (unordered, no resends). Clicks and keys stay on `ctl`, and later moves wait for them. Simulated with Pion on both ends, 2% loss: longest pointer freeze 1016 → 53 ms, p99 876 → 20 ms. It can't fix a slow link: on 2026-12-20 the laptop's own Wi-Fi was at -71 dBm and 4–34 Mbit/s on battery, with router pings up to 700 ms. `wlan_intf_opcode_media_streaming_mode` and the battery Wi-Fi power setting made no clear difference there.
+- **2.4 GHz is as important as 5 GHz (user, 2026-12-20).** At the user's desk 2.4 GHz moves ~43/36 Mbit/s (link 287), 5 GHz ~7/3 (link 8.5, -71 dBm). What was done:
+  - **Wi-Fi priority** (`wifi_windows.go`): packets to the phone are marked as video through qWAVE. DNS pings to the router on 2.4 GHz, 3 rounds without load: p99 212/388/330 ms unmarked, 60/76/61 ms marked. No clear difference with the link flooded at 60 Mbit/s.
+  - **First step fits the PC's link** (`linkRung`), so a connection doesn't begin by filling the router's queue.
+  - **Rate control:** delay only counts when the stream really loads the link, one spike isn't enough, and a full link drops straight below what arrives (it took 9 s on 2026-12-20). Pings use the `ptr` channel, so a lost packet isn't seen as delay.
+  - Not yet measured on the iPhone.
 - **Tests must stay on loopback with mDNS off** (`perf_test.go`), or every `go test` makes Windows Firewall ask.
 - **iPhone Low Power Mode** blocks video autoplay: `#tapStart` asks for one tap.
 - **Rate control:** the phone's freeze count only matters together with resends, loss or delay (a still screen also counts as a freeze). Tests in `ratectl_test.go`.

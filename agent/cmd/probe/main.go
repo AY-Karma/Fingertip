@@ -31,6 +31,7 @@ func main() {
 	key := flag.String("key", "", "pairing key (from %APPDATA%\\Fingertip\\config.json)")
 	dur := flag.Duration("d", 4*time.Second, "receive duration")
 	full := flag.Bool("full", false, "also test keyframe requests, adaptive bitrate and clipboard sync")
+	screen := flag.Bool("screen", false, "also test turning the picture off and on")
 	flag.Parse()
 
 	// 1. An unpaired client must be refused.
@@ -137,6 +138,24 @@ func main() {
 	s := dur.Seconds()
 	fmt.Printf("video:            %.1f fps, %.2f Mbit/s\n", float64(frames-f0)/s, float64(bytesIn-b0)*8/s/1e6)
 	fmt.Printf("control channel:  %d pongs (want 5), %d cursor updates (want >= 1)\n", pongs, curs)
+	if *screen {
+		count := func(d time.Duration) int { // frames received during d
+			f := frames
+			mu.Unlock()
+			time.Sleep(d)
+			mu.Lock()
+			return frames - f
+		}
+		dc.SendText(`{"t":"screen","d":false}`)
+		count(500 * time.Millisecond)
+		fmt.Printf("screen off:       %d frames in 3 s (want 0)\n", count(3*time.Second))
+		p := pongs
+		dc.SendText(`{"t":"ping","t0":1}`)
+		count(200 * time.Millisecond)
+		fmt.Printf("  control works:  %v (want true)\n", pongs > p)
+		dc.SendText(`{"t":"screen","d":true}`)
+		fmt.Printf("screen on again:  %d frames in 3 s (want >= 1)\n", count(3*time.Second))
+	}
 	if !*full {
 		return
 	}

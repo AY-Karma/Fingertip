@@ -49,10 +49,11 @@ func (c encCfg) quality() (picture, colour int) {
 }
 
 type encoder struct {
-	cfg   encCfg
-	cmd   *exec.Cmd
-	stdin io.Writer // takes keyframe requests; nil if this encoder can't
-	jumps int       // keyframes asked for so far
+	cfg     encCfg
+	cmd     *exec.Cmd
+	stdin   io.Writer // takes keyframe requests; nil if this encoder can't
+	jumps   int       // keyframes asked for so far
+	started time.Time
 }
 
 // keyframeArgs let askKeyframe work. FFmpeg looks at its input 10 times a second
@@ -238,6 +239,24 @@ func startRung() int {
 	return lastRung
 }
 
+// linkRung is the step a new connection starts on at most, from the speed of the
+// PC's own link. On Wi-Fi everything crosses the air twice (PC to router, router
+// to phone) next to everyone else's traffic. A 287 Mbit/s link on 2.4 GHz moved
+// about 40 one way, which leaves about 17 for the stream. Starting above that
+// fills the router's queue, and the first seconds lag. It climbs from there if
+// the link turns out to be better.
+func linkRung(ladder []encCfg, mbps float64) int {
+	if mbps <= 0 {
+		return 0
+	}
+	for i, c := range ladder {
+		if c.kbps <= 5000 || float64(c.kbps) <= mbps*60 {
+			return i
+		}
+	}
+	return 0
+}
+
 // switchEncoder moves the stream to cfg (see the comment at the top of this file).
 func (s *session) switchEncoder(cfg encCfg, why string) {
 	s.mu.Lock()
@@ -274,8 +293,33 @@ func (s *session) requestKeyframe(why string) {
 	})
 }
 
+// setScreen turns the picture off or on while the phone stays connected. Off
+// stops FFmpeg, so the PC captures, encodes and sends nothing; input still works.
+func (s *session) setScreen(on bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.screenOff == !on {
+		return
+	}
+	s.screenOff = !on
+	if on {
+		s.startLocked("screen turned on")
+		return
+	}
+	log.Printf("[s%d] screen turned off: capture stopped", s.id)
+	for _, e := range []*encoder{s.live, s.next} {
+		if e != nil {
+			e.cmd.Process.Kill()
+		}
+	}
+	s.live, s.next = nil, nil
+}
+
 func (s *session) startLocked(why string) {
-	e := &encoder{cfg: s.wantCfg}
+	if s.screenOff {
+		return // setScreen starts it when the picture is wanted again
+	}
+	e := &encoder{cfg: s.wantCfg, started: time.Now()}
 	cmd := exec.Command(s.ff, ffmpegArgs(e.cfg)...)
 	cmd.Stderr = &prefixWriter{p: fmt.Sprintf("[s%d ffmpeg] ", s.id)}
 	out, err := cmd.StdoutPipe()
@@ -295,6 +339,7 @@ func (s *session) startLocked(why string) {
 	s.lastSwitch = time.Now()
 	log.Printf("[s%d] encoder %s (%s)", s.id, e.cfg, why)
 	go s.runEncoder(e, out)
+	go s.nudgeUntilFirstFrame(e)
 	time.AfterFunc(4*time.Second, func() { // a replacement that never delivers a frame is dropped
 		s.mu.Lock()
 		stuck := s.next == e
@@ -309,6 +354,24 @@ func (s *session) startLocked(why string) {
 	})
 }
 
+// nudgeUntilFirstFrame moves the mouse 1 px and back until the new encoder has a
+// picture. On a completely still screen Windows gives the capture no first frame
+// until something changes, and the phone would stay black.
+func (s *session) nudgeUntilFirstFrame(e *encoder) {
+	for range 37 { // until startLocked gives up on it, 4 s after the start
+		time.Sleep(100 * time.Millisecond)
+		s.mu.Lock()
+		waiting := s.next == e && !s.closed
+		s.mu.Unlock()
+		if !waiting {
+			return
+		}
+		if time.Since(e.started) > 300*time.Millisecond { // FFmpeg isn't capturing before that
+			wakeDisplay()
+		}
+	}
+}
+
 func (s *session) runEncoder(e *encoder, out io.Reader) {
 	err := pumpFLV(out, func(au []byte) { s.onFrame(e, au) })
 	e.cmd.Wait()
@@ -320,8 +383,8 @@ func (s *session) runEncoder(e *encoder, out io.Reader) {
 	if s.live == e {
 		s.live = nil
 	}
-	if s.closed || s.live != nil || s.next != nil {
-		return // replaced on purpose, or a replacement is already starting
+	if s.closed || s.screenOff || s.live != nil || s.next != nil {
+		return // stopped or replaced on purpose, or a replacement is already starting
 	}
 	// The stream died on its own (e.g. the display mode changed). Start it
 	// again, unless it keeps failing.
@@ -432,14 +495,20 @@ type quality struct {
 	Rtt  float64 `json:"rtt"`  // ping time, ms
 	Fz   float64 `json:"fz"`   // picture freezes
 	Kbps float64 `json:"kbps"` // received video rate
+	Sent float64 `json:"-"`    // video rate the PC sent in that time
 }
 
 func (s *session) onQuality(q quality) {
 	s.mu.Lock()
-	if s.closed || len(s.ladder) < 2 {
+	if s.closed || s.screenOff || len(s.ladder) < 2 {
 		s.mu.Unlock()
 		return
 	}
+	now, sent := time.Now(), s.bytes.Load()
+	if dt := now.Sub(s.lastReport).Seconds(); dt > 0.3 && dt < 5 { // 0: reports bunched up on the way, unknown
+		q.Sent = float64(sent-s.sentBefore) * 8 / 1000 / dt
+	}
+	s.sentBefore, s.lastReport = sent, now
 	settling := s.next != nil || time.Since(s.lastSwitch) < 2*time.Second
 	why := s.rc.update(q, s.ladder, settling, time.Now())
 	cfg := s.ladder[s.rc.idx]
@@ -466,12 +535,23 @@ func (rc *rateCtl) update(q quality, ladder []encCfg, settling bool, now time.Ti
 	n := max(300, q.Pk+q.Ls)
 	loss, nack := q.Ls/n, q.Nk/n
 	cur := ladder[rc.idx]
-	busy := q.Kbps >= 0.3*float64(cur.kbps)
+	load := max(q.Kbps, q.Sent)
+	busy := load >= 0.3*float64(cur.kbps)
+	// Wi-Fi, 2.4 GHz above all, has short delays that aren't our doing: a
+	// neighbour, Bluetooth, the phone looking for other networks. Sending less
+	// only helps if we're what fills the link.
+	if !busy {
+		queue, q.Jb = 0, 0
+	}
 	// The phone also counts a freeze when a still screen simply sends no frames for
 	// a moment. It only means trouble together with resends, loss or delay.
 	froze := q.Fz > 0 && (loss > 0.01 || nack > 0.01 || queue > 40)
-	severe := loss > 0.12 || queue > 150 || q.Jb > 250
-	bad := severe || loss > 0.03 || nack > 0.08 || (queue > 40 && q.Rtt > 50) || q.Jb > 120 || froze
+	// One long delay while everything still arrives is a passing spike. With more
+	// going out than coming in, the link is full.
+	long := queue > 150 || q.Jb > 250
+	full := q.Kbps > 0 && q.Sent > 1.25*q.Kbps
+	severe := loss > 0.12 || (long && full)
+	bad := severe || long || loss > 0.03 || nack > 0.08 || (queue > 40 && q.Rtt > 50) || q.Jb > 120 || froze
 	good := loss < 0.01 && nack < 0.02 && queue < 20 && q.Jb < 80 && !froze
 	if settling { // a switch is under way; judge the new setting once it's running
 		rc.bad, rc.goodBusy = 0, 0
@@ -485,10 +565,17 @@ func (rc *rateCtl) update(q quality, ladder []encCfg, settling bool, now time.Ti
 	}
 	if (severe || rc.bad >= 2) && rc.idx < len(ladder)-1 {
 		step := 1
-		if severe {
+		if severe || long {
 			step = 2
 		}
 		rc.idx = min(len(ladder)-1, rc.idx+step)
+		// More went out than came in: what came in is all the link can carry. Go
+		// straight below it instead of feeling the way down while the queue grows.
+		if full {
+			for rc.idx < len(ladder)-1 && float64(ladder[rc.idx].kbps) > 0.85*q.Kbps {
+				rc.idx++
+			}
+		}
 		rc.bad = 0
 		if now.Sub(rc.lastUp) < 20*time.Second { // that step up was too much: wait longer next time
 			rc.upWait = min(rc.upWait*2, 120)
