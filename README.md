@@ -152,9 +152,11 @@ Open a section below to see how it works.
 
 | Gesture | Does |
 |---|---|
-| Tap | Click there |
+| Tap | Click there. Tap twice to double-click; the second tap doesn't have to hit the exact spot. |
 | Drag | Drag from there |
-| Hold | Right-click there |
+| Hold, or two-finger tap | Right-click there |
+| Two-finger drag | Scroll what's under your fingers |
+| Pinch | Zoom the picture on the phone |
 
 With `-output`, touches land on the monitor you see on the phone, not on the main one.
 

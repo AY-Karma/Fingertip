@@ -289,7 +289,7 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 	mbps := <-link
 	curMu.Lock()
 	nextID++
-	s := &session{id: nextID, pc: pc, track: track, ff: ff, enc: enc, in: &inputState{}, ptr: &pointerState{move: moveRelative, scroll: wheel}, ladder: buildLadder(enc), offerAt: time.Now()}
+	s := &session{id: nextID, pc: pc, track: track, ff: ff, enc: enc, in: &inputState{}, ptr: &pointerState{move: moveRelative, place: moveAbsolute, scroll: wheel}, ladder: buildLadder(enc), offerAt: time.Now()}
 	s.rc = rateCtl{idx: max(min(startRung(), len(s.ladder)-1), linkRung(s.ladder, mbps)), upWait: 6}
 	s.wantCfg = s.ladder[s.rc.idx]
 	s.screenOff = r.Header.Get("X-Screen") == "off"
@@ -371,25 +371,26 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 
 // ctlMsg is every message the phone sends on the "ctl" data channel.
 type ctlMsg struct {
-	T    string   `json:"t"`
-	X    float64  `json:"x"`
-	Y    float64  `json:"y"`
-	DX   float64  `json:"dx"`
-	DY   float64  `json:"dy"`
-	B    string   `json:"b"`
-	D    bool     `json:"d"`
-	VK   uint16   `json:"vk"`
-	S    string   `json:"s"`
-	Mods []uint16 `json:"mods"`
-	T0   float64  `json:"t0"`
-	U    float64  `json:"u"` // "p": scroll totals; X and Y are the move totals, N counts messages
-	W    float64  `json:"w"`
-	C    int      `json:"c"`  // "p": clicks and keys sent before it
-	Q    quality  `json:"q"`  // "q": connection report
-	ID   int      `json:"id"` // "clip": transfer id, chunk index, chunk count
-	I    int      `json:"i"`
-	N    int      `json:"n"`
-	Pst  bool     `json:"paste"` // "clip": also press Ctrl+V once it's on the clipboard
+	T    string      `json:"t"`
+	X    float64     `json:"x"`
+	Y    float64     `json:"y"`
+	DX   float64     `json:"dx"`
+	DY   float64     `json:"dy"`
+	B    string      `json:"b"`
+	D    bool        `json:"d"`
+	VK   uint16      `json:"vk"`
+	S    string      `json:"s"`
+	Mods []uint16    `json:"mods"`
+	T0   float64     `json:"t0"`
+	U    float64     `json:"u"` // "p": scroll totals; X and Y are the move totals, N counts messages
+	W    float64     `json:"w"`
+	C    int         `json:"c"`  // "p": clicks and keys sent before it
+	A    *[3]float64 `json:"a"`  // "p": place on the captured monitor, 0..1 each, and how many places so far
+	Q    quality     `json:"q"`  // "q": connection report
+	ID   int         `json:"id"` // "clip": transfer id, chunk index, chunk count
+	I    int         `json:"i"`
+	N    int         `json:"n"`
+	Pst  bool        `json:"paste"` // "clip": also press Ctrl+V once it's on the clipboard
 }
 
 func (s *session) handleCtl(dc *webrtc.DataChannel, data []byte) {
@@ -406,11 +407,11 @@ func (s *session) handleCtl(dc *webrtc.DataChannel, data []byte) {
 	case "ping":
 		b, _ := json.Marshal(map[string]any{"t": "pong", "t0": m.T0, "host": float64(time.Now().UnixMicro()) / 1000})
 		dc.SendText(string(b))
-	case "p": // pointer and scroll totals (trackpad mode); see pointer.go
+	case "p": // pointer and scrolling; see pointer.go
 		s.ptr.update(m)
 	case "mv": // relative move in screen pixels (trackpad mode)
 		moveRelative(toInt32(m.DX), toInt32(m.DY))
-	case "abs": // absolute position, 0..1 over the captured monitor (touch mode)
+	case "abs": // absolute position, 0..1 over the captured monitor (the probe)
 		moveAbsolute(m.X, m.Y)
 	case "btn":
 		s.ptr.act(func() { s.in.button(m.B, m.D) })

@@ -161,7 +161,7 @@ func FuzzCtl(f *testing.F) {
 	}
 	pc.Close()
 	f.Fuzz(func(t *testing.T, b []byte) {
-		s := &session{pc: pc, start: noFFmpeg, in: &inputState{}, ptr: &pointerState{move: moveRelative, scroll: wheel}, ladder: buildLadder("x264"), live: &encoder{}}
+		s := &session{pc: pc, start: noFFmpeg, in: &inputState{}, ptr: &pointerState{move: moveRelative, place: moveAbsolute, scroll: wheel}, ladder: buildLadder("x264"), live: &encoder{}}
 		s.wantCfg = s.ladder[0]
 		for range 3 { // the second and third time find what the first left behind
 			s.handleCtl(&webrtc.DataChannel{}, b)

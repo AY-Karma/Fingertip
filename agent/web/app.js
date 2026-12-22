@@ -409,7 +409,10 @@ addEventListener('resize', () => {
 const out = {
   mx: 0, my: 0, wx: 0, wy: 0, raf: 0,
   n: 0, sure: 0, acts: 0, tx: 0, ty: 0, tu: 0, tw: 0, again: 0, // messages, last one sent surely, clicks and keys, totals, repeat timer
-  move(dx, dy) { this.mx += dx; this.my += dy; this.kick(); },
+  at: null, puts: 0, fresh: false, // where Touch mode put the pointer: [x, y, count]
+  move(dx, dy) { if (!this.fresh) this.at = null; this.mx += dx; this.my += dy; this.kick(); },
+  // put the pointer at a screen point (Touch mode). The count tells the PC a new one from a repeat.
+  put(x, y) { const r = (v) => Math.round(v * 1e5) / 1e5, [nx, ny] = view.toPC(x, y); this.at = [r(nx), r(ny), ++this.puts]; this.fresh = true; this.kick(); },
   wheel(dx, dy) { this.wx += dx; this.wy += dy; this.kick(); },
   kick() {
     if (this.raf) return;
@@ -419,13 +422,14 @@ const out = {
   flush() {
     const ix = Math.trunc(this.mx), iy = Math.trunc(this.my);
     const wx = Math.trunc(this.wx), wy = Math.trunc(this.wy);
-    if (!(ix || iy || wx || wy)) return;
+    if (!(ix || iy || wx || wy || this.fresh)) return;
+    this.fresh = false;
     this.mx -= ix; this.my -= iy; this.wx -= wx; this.wy -= wy;
     if (!isOpen()) return;
     this.tx += ix; this.ty += iy; this.tu += wx; this.tw += wy;
     this.n++; this.post(); this.repeat(2);
   },
-  totals() { return { t: 'p', n: this.n, c: this.acts, x: this.tx, y: this.ty, u: this.tu, w: this.tw }; },
+  totals() { return { t: 'p', n: this.n, c: this.acts, x: this.tx, y: this.ty, u: this.tu, w: this.tw, a: this.at || undefined }; },
   post() {
     if (!ptrDc || ptrDc.readyState !== 'open') return send(this.totals());
     if (ptrDc.bufferedAmount < 400) put(ptrDc, this.totals()); // a stalled link: skip, don't pile up
@@ -435,22 +439,39 @@ const out = {
     if (times) this.again = setTimeout(() => { this.post(); this.repeat(times - 1); }, 40);
   },
   settle() { this.flush(); if (this.n > this.sure && send(this.totals())) this.sure = this.n; }, // surely there before what comes next
-  reset() { clearTimeout(this.again); this.n = this.sure = this.acts = this.tx = this.ty = this.tu = this.tw = 0; },
+  reset() { clearTimeout(this.again); this.at = null; this.fresh = false; this.n = this.puts = this.sure = this.acts = this.tx = this.ty = this.tu = this.tw = 0; },
 };
 function button(b, d) { if (d) endWord(); out.settle(); send({ t: 'btn', b, d }); } // flush: press and let go where the pointer ended up
 function click(b) { button(b, true); button(b, false); }
-function absAt(x, y) { out.settle(); const [nx, ny] = view.toPC(x, y); send({ t: 'abs', x: nx, y: ny }); }
 
 // ---------- gestures ----------
-const TAP_MS = 250, TAP_SLOP = 8, HOLD_MS = 450;
+const TAP_MS = 350, TAP_SLOP = 8, HOLD_MS = 450;
+const AGAIN_MS = 350, AGAIN_PT = 14; // Touch mode: a second tap this soon and close is a double-click
 const gesture = {
   kind: null,        // 'one' | 'two' | 'three' | 'done' (ignore until all fingers lift)
   pinching: false,
 };
 let g = {};          // per-gesture scratch
+let lastTap = { t: -1e9, x: 0, y: 0 }; // Touch mode
 let momentum = 0;
 
 // Only fingers on the picture count (targetTouches), not one resting on a button.
+// when: the time the finger did it, which a busy phone may only tell us later.
+function when(e) { const n = performance.now(); return Math.abs(n - e.timeStamp) < 2000 ? e.timeStamp : n; }
+// Speed from several events: a single one is too jumpy (they come unevenly).
+function smooth(old, now, dt, ms) { return old + (now - old) * (1 - Math.exp(-dt / ms)); }
+// The travel it took to tell a move from a tap isn't lost: it's added over the next
+// 12 points or so, so the pointer goes as far as the finger did, without a jump.
+function giveBack(g, dx, dy) {
+  const k = Math.min(1, Math.hypot(dx, dy) / 12), x = g.rx * k, y = g.ry * k;
+  g.rx -= x; g.ry -= y;
+  return [dx + x, dy + y];
+}
+// Slow is finer than the finger, fast goes further. v: points per ms.
+function pointerGain(v) {
+  const k = v < 0.15 ? 0.7 + 0.3 * Math.max(0, v - 0.03) / 0.12 : 1 + 1.6 * Math.min(2.5, v - 0.15);
+  return (cfg.sens * k) / Math.sqrt(view.z);
+}
 function pts(e) { return Array.from(e.targetTouches).map((t) => ({ x: t.clientX, y: t.clientY })); }
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
@@ -473,7 +494,7 @@ function setZoomMode(on) {
   flash(on ? 'Zoom mode: pinch, drag to look around. Your PC is not touched.' : 'Zoom mode off: touches control the PC again');
 }
 function zoomTouch(type, e) {
-  const p = pts(e), t = performance.now();
+  const p = pts(e), t = when(e);
   if (type === 'start') {
     if (p.length >= 2) {
       const m = mid(p[0], p[1]);
@@ -506,91 +527,117 @@ surface.addEventListener('touchstart', (e) => {
   if (takenOver) return; // let the browser make a click of it
   if (retryTimer && retry > 1) connect(); // waiting between tries: a touch means now
   e.preventDefault();
+  const gliding = momentum !== 0; // this touch stops the scrolling, so it's not a tap
   cancelAnimationFrame(momentum); momentum = 0;
   if (!$('keys').hidden && !kbdOpen) showKeys(false); // back on the screen: close the Keys bar
   if (zoomMode) return zoomTouch('start', e);
-  const p = pts(e), t = performance.now();
+  const p = pts(e), t = when(e), was = gesture.kind;
   if (p.length === 1) {
     letGo();
     gesture.kind = 'one';
-    g = { t0: t, x0: p[0].x, y0: p[0].y, lx: p[0].x, ly: p[0].y, lt: t, moved: false, dragging: false };
+    g = { t0: t, x0: p[0].x, y0: p[0].y, lx: p[0].x, ly: p[0].y, lt: t, v: 0, rx: 0, ry: 0, moved: false, dragging: false, quiet: gliding };
     const mine = g;
     g.hold = setTimeout(() => {
       if (g !== mine || g.moved || gesture.kind !== 'one') return;
-      if (cfg.mode === 'touch') { absAt(g.x0, g.y0); click('r'); gesture.kind = 'done'; } // hold = right-click
+      if (cfg.mode === 'touch') { out.put(g.x0, g.y0); click('r'); gesture.kind = 'done'; } // hold = right-click
+      else if (Math.hypot(g.lx - g.x0, g.ly - g.y0) > 5) startMove(); // moving slowly, not holding
       else { g.dragging = true; button('l', true); flash('Dragging: lift to drop'); } // hold = grab
     }, HOLD_MS);
-  } else if (p.length === 2 && gesture.kind !== 'three' && gesture.kind !== 'done') {
+  } else if (p.length === 2 && was !== 'three' && was !== 'done') {
     letGo();
-    const again = gesture.kind === 'two' ? g : {}; // one finger lifted and came back: go on from where it is now
-    gesture.kind = 'two';
+    const again = was === 'two' ? g : {}; // one finger lifted and came back: go on from where it is now
     const m = mid(p[0], p[1]);
-    g = { t0: t, d0: dist(p[0], p[1]), m0: m, lm: m, lt: t, moved: !!again.moved, mode: again.mode || null,
-      z0: view.z, px0: view.px, py0: view.py, vx: 0, vy: 0 };
-  } else if (p.length >= 3 && gesture.kind !== 'three' && gesture.kind !== 'done') { // fingers can land together
+    g = { t0: t, d0: dist(p[0], p[1]), m0: m, lm: m, lt: t, mode: again.mode || null, axis: again.axis || '',
+      quiet: gliding || (!!was && (g.moved || g.quiet)), // not a tap
+      z0: view.z, px0: view.px, py0: view.py, vx: 0, vy: 0, rx: 0, ry: 0 };
+    gesture.kind = 'two';
+  } else if (p.length >= 3 && was !== 'three' && was !== 'done') { // fingers can land together
     letGo();
-    gesture.kind = 'three';
+    gesture.kind = was && (g.moved || g.mode) ? 'done' : 'three'; // one more finger while scrolling isn't a tap
     g = { t0: t };
   }
 }, { passive: false });
 
+function startMove() { g.moved = true; clearTimeout(g.hold); g.rx = g.lx - g.x0; g.ry = g.ly - g.y0; }
+
 surface.addEventListener('touchmove', (e) => {
   e.preventDefault();
   if (zoomMode) return zoomTouch('move', e);
-  const p = pts(e), t = performance.now();
+  const p = pts(e), t = when(e);
   if (gesture.kind === 'one' && p.length === 1) {
     const dx = p[0].x - g.lx, dy = p[0].y - g.ly, dt = Math.max(1, t - g.lt);
-    if (!g.moved && Math.hypot(p[0].x - g.x0, p[0].y - g.y0) > TAP_SLOP) { g.moved = true; clearTimeout(g.hold); }
+    g.v = smooth(g.v, Math.hypot(dx, dy) / dt, dt, 25);
+    // Once it's grabbed there's no tap to mistake it for: react sooner.
+    if (!g.moved && Math.hypot(p[0].x - g.x0, p[0].y - g.y0) > (g.dragging ? 3 : TAP_SLOP)) startMove();
     g.lx = p[0].x; g.ly = p[0].y; g.lt = t;
     if (!g.moved) return;
     if (cfg.mode === 'trackpad') {
-      const speed = Math.hypot(dx, dy) / dt; // points per ms
-      const gain = (cfg.sens * (1 + 1.6 * Math.min(2.5, Math.max(0, speed - 0.15)))) / Math.sqrt(view.z);
-      out.move(dx * gain, dy * gain);
+      const k = pointerGain(g.v), [x, y] = giveBack(g, dx, dy);
+      out.move(x * k, y * k);
     } else {
-      if (!g.dragging) { g.dragging = true; absAt(g.x0, g.y0); button('l', true); }
-      absAt(p[0].x, p[0].y);
+      if (!g.dragging) { g.dragging = true; out.put(g.x0, g.y0); button('l', true); }
+      out.put(p[0].x, p[0].y);
     }
   } else if (gesture.kind === 'two' && p.length === 2) {
-    const m = mid(p[0], p[1]), d = dist(p[0], p[1]);
+    const m = mid(p[0], p[1]), d = dist(p[0], p[1]), dt = Math.max(1, t - g.lt);
+    const dx = m.x - g.lm.x, dy = m.y - g.lm.y;
     if (!g.mode) { // fingers spreading/closing = zoom the phone view; moving together = scroll the PC
-      const spread = Math.abs(d - g.d0), travel = Math.hypot(m.x - g.m0.x, m.y - g.m0.y);
-      if (spread > 16 && spread > travel * 0.8) g.mode = 'pinch';
-      else if (travel > 14 && spread < travel * 0.5) g.mode = 'scroll';
+      const tx = m.x - g.m0.x, ty = m.y - g.m0.y, spread = Math.abs(d - g.d0), travel = Math.hypot(tx, ty);
+      if (spread > 16 && spread > travel * 0.8) { // from here on, so the picture doesn't jump
+        g.mode = 'pinch'; g.d0 = d; g.m0 = m; g.z0 = view.z; g.px0 = view.px; g.py0 = view.py;
+      } else if (travel > 14 && spread <= travel * 0.8) {
+        g.mode = 'scroll'; g.rx = g.lm.x - g.m0.x; g.ry = g.lm.y - g.m0.y;
+        g.axis = Math.abs(ty) > 2 * Math.abs(tx) ? 'y' : Math.abs(tx) > 2 * Math.abs(ty) ? 'x' : '';
+        if (cfg.mode === 'touch') out.put(g.m0.x, g.m0.y); // scroll what's under the fingers
+      }
     }
-    if (g.mode) g.moved = true;
     if (g.mode === 'pinch') {
       if (!cfg.screen) return; // no picture to zoom
       gesture.pinching = true;
       view.pinch(g.z0, g.px0, g.py0, g.m0.x, g.m0.y, m.x, m.y, d / g.d0);
     } else if (g.mode === 'scroll') {
-      const dx = m.x - g.lm.x, dy = m.y - g.lm.y, dt = Math.max(1, t - g.lt);
-      const k = 3 * cfg.scroll;
-      out.wheel(-dx * k, dy * k); // natural scrolling: content follows the fingers
-      g.vx = 0.7 * g.vx + 0.3 * (dx / dt); g.vy = 0.7 * g.vy + 0.3 * (dy / dt);
+      g.vx = smooth(g.vx, dx / dt, dt, 30); g.vy = smooth(g.vy, dy / dt, dt, 30);
+      // Straight up and down stays straight, until the fingers clearly turn.
+      const vx = Math.abs(g.vx), vy = Math.abs(g.vy);
+      if ((g.axis === 'y' && vx > vy && vx > 0.1) || (g.axis === 'x' && vy > vx && vy > 0.1)) g.axis = '';
+      scrollBy(...giveBack(g, dx, dy), g.axis);
     }
     g.lm = m; g.lt = t;
   }
 }, { passive: false });
 
+// Natural scrolling: the content follows the fingers.
+function scrollBy(dx, dy, axis) {
+  const k = (3 * cfg.scroll) / Math.sqrt(view.z);
+  out.wheel(axis === 'y' ? 0 : -dx * k, axis === 'x' ? 0 : dy * k);
+}
+
 function onEnd(e) {
   if (takenOver) return;
   e.preventDefault();
   if (zoomMode) return zoomTouch('end', e);
-  const t = performance.now();
-  if (e.targetTouches.length > 0) return; // wait until every finger is up
-  const kind = gesture.kind;
+  const t = when(e);
+  if (e.targetTouches.length > 0) { if (gesture.kind === 'two') g.up = t; return; } // wait until every finger is up
+  const kind = gesture.kind, touch = cfg.mode === 'touch';
   gesture.kind = null; gesture.pinching = false;
   if (kind === 'one') {
     if (g.dragging) return letGo();
     clearTimeout(g.hold);
-    if (!g.moved && t - g.t0 < (cfg.mode === 'touch' ? HOLD_MS : TAP_MS)) {
-      if (cfg.mode === 'touch') absAt(g.x0, g.y0);
-      click('l');
+    if (g.moved || g.quiet || t - g.t0 >= (touch ? HOLD_MS : TAP_MS)) return;
+    if (touch) {
+      // Fingers never hit the same spot twice, and Windows wants a double-click within
+      // a few pixels: the second tap clicks where the first one did.
+      if (t - lastTap.t < AGAIN_MS && dist(lastTap, { x: g.x0, y: g.y0 }) < AGAIN_PT) lastTap.t = t;
+      else lastTap = { t, x: g.x0, y: g.y0 };
+      out.put(lastTap.x, lastTap.y);
     }
+    click('l');
   } else if (kind === 'two') {
-    if (!g.moved && t - g.t0 < 350) click('r');
-    else if (g.mode === 'scroll') glide(g.vx, g.vy);
+    if (g.mode === 'scroll') { if ((g.up || t) - g.lt < 60) glide(g.vx, g.vy, g.axis); } // stopped first, then lifted: stay there
+    else if (!g.mode && !g.quiet && t - g.t0 < 350) {
+      if (touch) out.put(g.m0.x, g.m0.y);
+      click('r');
+    }
   } else if (kind === 'three') {
     if (t - g.t0 < 400) toggleKeyboard();
   }
@@ -608,14 +655,14 @@ surface.addEventListener('touchcancel', onCancel, { passive: false });
 document.addEventListener('gesturestart', (e) => e.preventDefault()); // block page zoom (WebKit)
 
 // Momentum after a two-finger flick, like a real trackpad.
-function glide(vx, vy) {
+function glide(vx, vy, axis) {
+  if (axis === 'y') vx = 0; else if (axis === 'x') vy = 0;
   if (Math.hypot(vx, vy) < 0.25) return;
   let last = performance.now();
-  const k = 3 * cfg.scroll;
   const step = (t) => {
     const dt = Math.min(32, t - last); last = t;
     vx *= Math.pow(0.95, dt / 16); vy *= Math.pow(0.95, dt / 16);
-    out.wheel(-vx * dt * k, vy * dt * k);
+    scrollBy(vx * dt, vy * dt, axis);
     momentum = Math.hypot(vx, vy) > 0.02 ? requestAnimationFrame(step) : 0;
   };
   momentum = requestAnimationFrame(step);
