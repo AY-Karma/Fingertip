@@ -17,7 +17,7 @@ The user's iPhone controls this Windows 11 laptop (Lenovo Legion 82JU, RTX 3060 
   - Streaming to the iPhone (2026-12-19, 6 x 12 s): ~0.85% CPU and ~165 MB RAM. Idle: 0% CPU, 20–60 MB RAM. NVENC ~10–20% busy and +~250 MB VRAM; overall GPU stays near its baseline.
   - The user requires PC load to stay "none to negligible". Keep it that way.
 
-## Done (on `main` in the private repo github.com/AY-Karma/Fingertip, except the 2026-12-22 rounds, which are local commits on `claude/ecstatic-lamport-yli3iz`)
+## Done (on `main` in the repo github.com/AY-Karma/Fingertip, public since at least 2026-12-22; the 2026-12-22 rounds are on the branch `upgrade/performance-and-new-design`)
 - **Agent:**
   - Capture, encode, WebRTC, and a pairing check on `/offer`.
   - SendInput mouse (relative and absolute, using virtual-desktop coordinates; the process is DPI-aware), wheel and horizontal wheel, keys, combos (`VkKeyScanW` for characters), and Unicode text.
