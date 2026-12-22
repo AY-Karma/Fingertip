@@ -60,15 +60,18 @@ const S = { rtt: 0, rttMax: 0, pings: [], weak: 0, // pings: when the unanswered
 
 const isOpen = () => !!dc && dc.readyState === 'open';
 const ACTS = new Set(['btn', 'key', 'combo', 'txt']); // the PC makes later moves wait for these
+// put sends on a channel. send() throws when the channel is closing or its buffer
+// is full; that must not break the touch or key being handled.
+function put(ch, o) { try { ch.send(JSON.stringify(o)); return true; } catch { return false; } }
 function send(o) {
-  if (!isOpen()) return;
-  dc.send(JSON.stringify(o));
+  if (!isOpen() || !put(dc, o)) return false;
   if (ACTS.has(o.t)) out.acts++;
+  return true;
 }
 
 const OFFER_MS = 8000;
 async function connect() {
-  clearTimeout(retryTimer);
+  stopRetry(); takenOver = false;
   teardown();
   if (!pairKey) { setStatus('Not paired. Scan the QR code shown on your PC.'); return; }
   setStatus(retry ? 'Reconnecting…' : 'Connecting…');
@@ -83,14 +86,20 @@ async function connect() {
   dc = myPc.createDataChannel('ctl', { ordered: true });
   ptrDc = myPc.createDataChannel('ptr', { ordered: false, maxRetransmits: 0 }); // never waits for a lost packet
   dc.onopen = () => {
+    endWord(); // what was typed before now didn't reach the PC
     send({ t: 'screen', d: cfg.screen }); // in case it was switched while connecting
     ping(); pingTimer = setInterval(ping, 500);
     clearInterval(statsTimer); statsTimer = setInterval(report, 1000);
   };
+  dc.onclose = () => { if (myPc === pc) scheduleRetry(); }; // the PC ended it: don't wait for ICE to notice
   dc.onmessage = (e) => {
-    const m = JSON.parse(e.data);
+    if (myPc !== pc) return; // e.g. "taken" for a connection this phone replaced itself
+    let m;
+    try { m = JSON.parse(e.data); } catch { return; }
+    if (!m) return;
     if (m.t === 'cur') view.follow(m.x, m.y);
     else if (m.t === 'clip') clipFromPC(m);
+    else if (m.t === 'taken') onTaken();
     else if (m.t === 'rate') { S.rate = m; renderStatus(); }
     else if (m.t === 'pong') {
       S.rtt = now() - m.t0; S.pings = S.pings.filter((t) => t > m.t0); S.rttMax = Math.max(S.rttMax, S.rtt);
@@ -107,9 +116,10 @@ async function connect() {
   myPc.onconnectionstatechange = () => {
     if (myPc !== pc) return;
     const st = myPc.connectionState;
-    if (st === 'connected') { clearTimeout(retryTimer); retry = 0; S.since = S.since || now(); setStatus(''); keepAwake(); }
+    if (st === 'connected') { stopRetry(); retry = 0; S.since = S.since || now(); setStatus(''); keepAwake(); }
     if (st === 'failed' || st === 'disconnected' || st === 'closed') scheduleRetry();
   };
+  let limit = 0;
   try {
     await myPc.setLocalDescription(await myPc.createOffer());
     // The PC is on the same Wi-Fi, so the phone's own local address is all it
@@ -125,7 +135,7 @@ async function connect() {
     if (myPc !== pc) return; // left, or connecting again, in the meantime
     // Without a limit, a request to a sleeping PC can hang for a minute.
     const req = offerReq = new AbortController();
-    setTimeout(() => req.abort(), OFFER_MS);
+    limit = setTimeout(() => req.abort(), OFFER_MS);
     const r = await fetch('/offer', {
       method: 'POST', signal: req.signal,
       headers: { 'Content-Type': 'application/json', 'X-Pair-Key': pairKey, 'X-Screen': cfg.screen ? 'on' : 'off' },
@@ -143,15 +153,25 @@ async function connect() {
     await myPc.setRemoteDescription(await r.json());
   } catch (err) {
     if (myPc === pc) { setStatus("Can't reach your PC. Is Fingertip running, and are you on the same Wi-Fi?"); scheduleRetry(); }
-  }
+  } finally { clearTimeout(limit); }
 }
 
+function stopRetry() { clearTimeout(retryTimer); retryTimer = 0; }
 function scheduleRetry() {
-  clearTimeout(retryTimer);
-  if (document.hidden) return;
+  if (retryTimer || document.hidden) return; // one lost connection is reported in several ways
   const wait = Math.min(5000, 500 * 2 ** retry++);
   if (!statusText) setStatus('Reconnecting…');
   retryTimer = setTimeout(connect, wait);
+}
+
+// Another device connected to the PC. Don't reconnect by itself: the two would
+// take the PC from each other forever. A tap (see surface.onclick) takes it back.
+let takenOver = false;
+function onTaken() {
+  stopRetry(); resetTouch(); teardown();
+  takenOver = true; warnText = ''; tapStart.hidden = true; showStatsBox(false);
+  setStatus('Another device is using your PC. Tap to connect here.');
+  if (wakeLock) wakeLock.release().catch(() => {});
 }
 
 // teardown closes the connection. leaving=true means the app is going to the
@@ -177,7 +197,7 @@ function ping() {
   const t0 = now(), m = { t: 'ping', t0 };
   if (!isOpen()) return;
   S.pings.push(t0);
-  if (ptrDc && ptrDc.readyState === 'open') ptrDc.send(JSON.stringify(m)); else send(m);
+  if (ptrDc && ptrDc.readyState === 'open') put(ptrDc, m); else send(m);
 }
 // The longest ping since last asked. On a link that just filled up the answers
 // are what's late, so two or more still missing count with their age (one alone
@@ -200,7 +220,7 @@ async function keepAwake() {
 // While the phone is locked or the app is in the background nothing runs: no
 // connection, no pings, no timers, and the PC stops capturing. Coming back
 // connects again at once.
-function leave() { clearTimeout(retryTimer); teardown(true); warnText = ''; statsEl.hidden = true; }
+function leave() { stopRetry(); resetTouch(); teardown(true); warnText = ''; statsEl.hidden = true; }
 function comeBack() { if (!document.hidden && !pc) { retry = 0; connect(); } }
 document.addEventListener('visibilitychange', () => (document.hidden ? leave() : comeBack()));
 addEventListener('pagehide', leave);
@@ -215,8 +235,8 @@ function showStatsBox(on) { if (statsEl.hidden === on) statsEl.hidden = !on; }
 async function report() {
   if (!pc || pc.connectionState !== 'connected') { warnText = ''; renderStatus(); showStatsBox(false); return; }
   if (!cfg.screen) { warnWeak(worstRtt() > 80); prevStats = null; renderStatus(); showStatsBox(false); return; } // no picture to measure
-  const myPc = pc, stats = await myPc.getStats();
-  if (myPc !== pc || !cfg.screen) return; // left, reconnected or screen off meanwhile
+  const myPc = pc, stats = await myPc.getStats().catch(() => null); // fails if it's just closing
+  if (!stats || myPc !== pc || !cfg.screen) return; // left, reconnected or screen off meanwhile
   let inb = null, pair = null;
   stats.forEach((s) => {
     if (s.type === 'inbound-rtp' && s.kind === 'video') inb = s;
@@ -387,7 +407,7 @@ const out = {
   totals() { return { t: 'p', n: this.n, c: this.acts, x: this.tx, y: this.ty, u: this.tu, w: this.tw }; },
   post() {
     if (!ptrDc || ptrDc.readyState !== 'open') return send(this.totals());
-    if (ptrDc.bufferedAmount < 400) ptrDc.send(JSON.stringify(this.totals())); // a stalled link: skip, don't pile up
+    if (ptrDc.bufferedAmount < 400) put(ptrDc, this.totals()); // a stalled link: skip, don't pile up
   },
   repeat(times) {
     clearTimeout(this.again);
@@ -396,7 +416,7 @@ const out = {
   settle() { this.flush(); if (this.n) send(this.totals()); }, // surely there before what comes next
   reset() { clearTimeout(this.again); this.n = this.acts = this.tx = this.ty = this.tu = this.tw = 0; },
 };
-function button(b, d) { out.settle(); send({ t: 'btn', b, d }); } // flush: press and let go where the pointer ended up
+function button(b, d) { if (d) endWord(); out.settle(); send({ t: 'btn', b, d }); } // flush: press and let go where the pointer ended up
 function click(b) { button(b, true); button(b, false); }
 function absAt(x, y) { out.settle(); const [nx, ny] = view.toPC(x, y); send({ t: 'abs', x: nx, y: ny }); }
 
@@ -409,15 +429,24 @@ const gesture = {
 let g = {};          // per-gesture scratch
 let momentum = 0;
 
-function pts(e) { return Array.from(e.touches).map((t) => ({ x: t.clientX, y: t.clientY })); }
+// Only fingers on the picture count (targetTouches), not one resting on a button.
+function pts(e) { return Array.from(e.targetTouches).map((t) => ({ x: t.clientX, y: t.clientY })); }
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+
+function letGo() { clearTimeout(g.hold); if (g.dragging) { g.dragging = false; button('l', false); } }
+// resetTouch forgets the touch in progress: its end may never arrive here.
+function resetTouch() {
+  letGo(); cancelAnimationFrame(momentum); momentum = 0;
+  gesture.kind = null; gesture.pinching = false; zg = null;
+}
 
 // ---------- Zoom mode: magnify the picture on the phone only ----------
 // Nothing is sent to the PC: one finger pans, two fingers pinch-zoom (and pan),
 // double-tap toggles between fit and 2.5×.
 let zoomMode = false, zg = null, lastViewTap = { t: 0, x: 0, y: 0 };
 function setZoomMode(on) {
+  resetTouch();
   zoomMode = on;
   $('btnZoom').classList.toggle('on', on);
   flash(on ? 'Zoom mode: pinch, drag to look around. Your PC is not touched.' : 'Zoom mode off: touches control the PC again');
@@ -428,7 +457,7 @@ function zoomTouch(type, e) {
     if (p.length >= 2) {
       const m = mid(p[0], p[1]);
       zg = { two: true, d0: dist(p[0], p[1]), m0: m, z0: view.z, px0: view.px, py0: view.py };
-    } else if (!zg || !zg.two) zg = { two: false, lx: p[0].x, ly: p[0].y, x0: p[0].x, y0: p[0].y, t0: t, moved: false };
+    } else zg = { two: false, lx: p[0].x, ly: p[0].y, x0: p[0].x, y0: p[0].y, t0: t, moved: false };
   } else if (type === 'move' && zg) {
     if (zg.two && p.length >= 2) {
       const m = mid(p[0], p[1]);
@@ -439,7 +468,7 @@ function zoomTouch(type, e) {
       if (Math.hypot(p[0].x - zg.x0, p[0].y - zg.y0) > TAP_SLOP) zg.moved = true;
       view.clamp(); view.apply();
     }
-  } else if (type === 'end' && e.touches.length === 0 && zg) {
+  } else if (type === 'end' && e.targetTouches.length === 0 && zg) {
     if (!zg.two && !zg.moved && t - zg.t0 < TAP_MS) { // double-tap: zoom in there, or back to fit
       if (t - lastViewTap.t < 320 && Math.hypot(zg.x0 - lastViewTap.x, zg.y0 - lastViewTap.y) < 40) {
         if (view.z > 1.05) view.reset();
@@ -451,13 +480,16 @@ function zoomTouch(type, e) {
   }
 }
 
+surface.onclick = () => { if (takenOver) { retry = 0; connect(); } };
 surface.addEventListener('touchstart', (e) => {
+  if (takenOver) return; // let the browser make a click of it
   e.preventDefault();
   cancelAnimationFrame(momentum); momentum = 0;
   if (!$('keys').hidden && !kbdOpen) showKeys(false); // back on the screen: close the Keys bar
   if (zoomMode) return zoomTouch('start', e);
   const p = pts(e), t = performance.now();
-  if (p.length === 1 && !gesture.kind) {
+  if (p.length === 1) {
+    letGo();
     gesture.kind = 'one';
     g = { t0: t, x0: p[0].x, y0: p[0].y, lx: p[0].x, ly: p[0].y, lt: t, moved: false, dragging: false };
     const mine = g;
@@ -466,13 +498,15 @@ surface.addEventListener('touchstart', (e) => {
       if (cfg.mode === 'touch') { absAt(g.x0, g.y0); click('r'); gesture.kind = 'done'; } // hold = right-click
       else { g.dragging = true; button('l', true); flash('Dragging: lift to drop'); } // hold = grab
     }, HOLD_MS);
-  } else if (p.length === 2 && (gesture.kind === 'one' || !gesture.kind)) {
-    if (gesture.kind === 'one') { clearTimeout(g.hold); if (g.dragging) button('l', false); }
+  } else if (p.length === 2 && gesture.kind !== 'three' && gesture.kind !== 'done') {
+    letGo();
+    const again = gesture.kind === 'two' ? g : {}; // one finger lifted and came back: go on from where it is now
     gesture.kind = 'two';
     const m = mid(p[0], p[1]);
-    g = { t0: t, d0: dist(p[0], p[1]), m0: m, lm: m, lt: t, moved: false, mode: null,
+    g = { t0: t, d0: dist(p[0], p[1]), m0: m, lm: m, lt: t, moved: !!again.moved, mode: again.mode || null,
       z0: view.z, px0: view.px, py0: view.py, vx: 0, vy: 0 };
-  } else if (p.length === 3) {
+  } else if (p.length >= 3 && gesture.kind !== 'three' && gesture.kind !== 'done') { // fingers can land together
+    letGo();
     gesture.kind = 'three';
     g = { t0: t };
   }
@@ -518,15 +552,16 @@ surface.addEventListener('touchmove', (e) => {
 }, { passive: false });
 
 function onEnd(e) {
+  if (takenOver) return;
   e.preventDefault();
   if (zoomMode) return zoomTouch('end', e);
   const t = performance.now();
-  if (e.touches.length > 0) return; // wait until every finger is up
+  if (e.targetTouches.length > 0) return; // wait until every finger is up
   const kind = gesture.kind;
   gesture.kind = null; gesture.pinching = false;
   if (kind === 'one') {
+    if (g.dragging) return letGo();
     clearTimeout(g.hold);
-    if (g.dragging) { button('l', false); return; }
     if (!g.moved && t - g.t0 < (cfg.mode === 'touch' ? HOLD_MS : TAP_MS)) {
       if (cfg.mode === 'touch') absAt(g.x0, g.y0);
       click('l');
@@ -539,14 +574,12 @@ function onEnd(e) {
   }
 }
 // iOS cancels a touch when one of its own edge swipes (home bar, Control Centre)
-// takes over. That must never count as a tap: just let go of anything held.
+// takes over. That must never count as a tap: just let go of anything held, and
+// ignore the fingers that are still down.
 function onCancel(e) {
   e.preventDefault();
-  if (zoomMode) { zg = null; return; }
-  if (e.touches.length > 0) return;
-  const kind = gesture.kind;
-  gesture.kind = null; gesture.pinching = false;
-  if (kind === 'one') { clearTimeout(g.hold); if (g.dragging) button('l', false); }
+  resetTouch();
+  if (e.targetTouches.length > 0) gesture.kind = 'done';
 }
 surface.addEventListener('touchend', onEnd, { passive: false });
 surface.addEventListener('touchcancel', onCancel, { passive: false });
@@ -579,33 +612,67 @@ function clearMods() { mods.clear(); document.querySelectorAll('#keys .mod').for
 function pressKey(vk) { send({ t: 'combo', mods: modList(), vk }); clearMods(); }
 function typeChars(s) {
   if (!s) return;
-  if (mods.size) { for (const ch of s) send({ t: 'combo', mods: modList(), s: ch }); clearMods(); }
-  else send({ t: 'txt', s });
+  const chars = Array.from(s);
+  if (mods.size) { for (const ch of chars) send({ t: 'combo', mods: modList(), s: ch }); clearMods(); }
+  else for (let i = 0; i < chars.length; i += CHUNK) send({ t: 'txt', s: chars.slice(i, i + CHUNK).join('') });
+}
+
+// Android keyboards, and Japanese or Chinese ones, build a word up in the box
+// (composition) and may still change it. The box is left alone until the word is
+// done, and the PC gets only the difference each time.
+let composing = false, typed = SENTINEL; // typed: the box as the PC has it
+function resetBox() {
+  composing = false; typed = SENTINEL; kbd.value = SENTINEL;
+  if (kbdOpen) caretToEnd();
+}
+function caretToEnd() { kbd.setSelectionRange(kbd.value.length, kbd.value.length); }
+// endWord: something else happens on the PC (a click, a key), so later changes to
+// this word must not send Backspaces there.
+function endWord() { if (typed !== SENTINEL) resetBox(); }
+function syncBox() {
+  const had = Array.from(typed), has = Array.from(kbd.value); // whole characters: an emoji is one Backspace
+  let same = 0;
+  while (same < had.length && had[same] === has[same]) same++;
+  const add = has.slice(same).join(''), shortcut = mods.size > 0;
+  typed = kbd.value;
+  for (let i = same; i < had.length; i++) { // armed Ctrl/Alt... are for the new text, if there is any
+    if (add) send({ t: 'combo', mods: [], vk: VK.Backspace }); else pressKey(VK.Backspace);
+  }
+  typeChars(add);
+  if (shortcut && (add || same < had.length)) resetBox(); // the PC didn't type it, so it's no part of a word
 }
 
 kbd.addEventListener('beforeinput', (e) => {
+  if (!e.cancelable) return; // it will be in the box: 'input' below sends it
+  if (composing && e.inputType !== 'insertLineBreak' && e.inputType !== 'insertParagraph') return;
   switch (e.inputType) {
     case 'insertText': e.preventDefault(); typeChars(e.data); break;
-    case 'insertLineBreak': case 'insertParagraph': e.preventDefault(); pressKey(VK.Enter); break;
+    case 'insertLineBreak': case 'insertParagraph': e.preventDefault(); endWord(); pressKey(VK.Enter); break;
     case 'deleteContentBackward': e.preventDefault(); pressKey(VK.Backspace); break;
     case 'deleteWordBackward': e.preventDefault(); send({ t: 'combo', mods: [VK.Ctrl], vk: VK.Backspace }); break;
     case 'insertFromPaste': e.preventDefault(); typeChars(e.dataTransfer ? e.dataTransfer.getData('text/plain') : e.data); break;
     // anything else (e.g. composition keyboards) is handled by the 'input' fallback below
   }
 });
-kbd.addEventListener('input', () => { // fallback: diff against the sentinel
-  const v = kbd.value;
-  if (v === SENTINEL) return;
-  if (v.startsWith(SENTINEL)) typeChars(v.slice(SENTINEL.length));
-  else if (v.length < SENTINEL.length) for (let i = 0; i < SENTINEL.length - v.length; i++) pressKey(VK.Backspace);
-  kbd.value = SENTINEL;
+kbd.addEventListener('compositionstart', () => { composing = true; });
+kbd.addEventListener('compositionupdate', () => { composing = true; });
+kbd.addEventListener('compositionend', () => { if (composing) { syncBox(); resetBox(); } });
+kbd.addEventListener('input', (e) => { // whatever 'beforeinput' didn't take
+  if (e.inputType === 'deleteCompositionText') return; // Safari empties the box just before putting in the final word
+  syncBox();
+  if (!composing) resetBox();
+});
+// Holding the space bar moves the caret. At the start, Backspace would do nothing.
+document.addEventListener('selectionchange', () => {
+  if (kbdOpen && !composing && kbd.selectionStart !== kbd.value.length) caretToEnd();
 });
 kbd.addEventListener('keydown', (e) => { // hardware keyboards: keys that don't produce text
+  if (e.keyCode === 229) return; // the phone's keyboard is using it, e.g. to pick a word
   const map = { ArrowLeft: VK.Left, ArrowRight: VK.Right, ArrowUp: VK.Up, ArrowDown: VK.Down, Escape: VK.Esc,
     Tab: VK.Tab, Delete: VK.Del, Home: VK.Home, End: VK.End, PageUp: VK.PgUp, PageDown: VK.PgDn };
   const vk = map[e.key];
   const hwMods = [e.ctrlKey && VK.Ctrl, e.altKey && VK.Alt, e.metaKey && VK.Ctrl, e.shiftKey && VK.Shift].filter(Boolean);
-  if (vk) { e.preventDefault(); send({ t: 'combo', mods: [...hwMods, ...modList()], vk }); clearMods(); }
+  if (vk) { e.preventDefault(); endWord(); send({ t: 'combo', mods: [...hwMods, ...modList()], vk }); clearMods(); }
   else if ((e.ctrlKey || e.metaKey || e.altKey) && e.key.length === 1) { // Cmd+C on an iPad keyboard = Ctrl+C
     e.preventDefault(); send({ t: 'combo', mods: hwMods, s: e.key.toLowerCase() });
   }
@@ -616,8 +683,8 @@ function toggleKeyboard() {
   if (kbdOpen) { kbd.blur(); return; }
   kbd.focus({ preventScroll: true });
 }
-kbd.addEventListener('focus', () => { kbdOpen = true; $('btnKbd').classList.add('on'); showKeys(true); });
-kbd.addEventListener('blur', () => { kbdOpen = false; $('btnKbd').classList.remove('on'); placeKeys(); bumpToolbar(); });
+kbd.addEventListener('focus', () => { kbdOpen = true; resetBox(); $('btnKbd').classList.add('on'); showKeys(true); });
+kbd.addEventListener('blur', () => { kbdOpen = false; resetBox(); $('btnKbd').classList.remove('on'); placeKeys(); bumpToolbar(); });
 
 // Keep the extra-keys bar sitting just above the iOS keyboard.
 function placeKeys() {
@@ -650,7 +717,7 @@ for (const [label, act, sep] of KEY_BAR) {
   if (act === 'mod') {
     b.classList.add('mod');
     b.onclick = () => { if (mods.has(label)) mods.delete(label); else mods.add(label); b.classList.toggle('armed', mods.has(label)); };
-  } else b.onclick = act;
+  } else b.onclick = () => { endWord(); act(); };
   // keep the iOS keyboard open while tapping the bar
   b.addEventListener('pointerdown', (e) => { if (kbdOpen) e.preventDefault(); });
   $('keys').appendChild(b);
@@ -675,9 +742,9 @@ function copyToPhone(text) {
   let ok = false;
   try {
     if (kbdOpen) { // copy through the focused keyboard box, so the keyboard stays up
-      kbd.value = text; kbd.setSelectionRange(0, text.length);
+      resetBox(); kbd.value = text; kbd.setSelectionRange(0, text.length);
       ok = document.execCommand('copy');
-      kbd.value = SENTINEL; kbd.setSelectionRange(SENTINEL.length, SENTINEL.length);
+      resetBox();
     } else {
       clipEl.textContent = text;
       const sel = getSelection(), r = document.createRange();
@@ -698,6 +765,7 @@ document.addEventListener('touchend', () => {
 // paste into a box and it's sent to the PC clipboard (and pasted there).
 const pasteSheet = $('pasteSheet'), pasteBox = $('pasteBox');
 const CLIP_MAX = 200000; // characters; the PC drops anything longer
+const CHUNK = 4000; // characters in one message, well under the channel's limit
 let clipOutId = 0;
 function openPaste() {
   pasteBox.value = '';
@@ -705,21 +773,25 @@ function openPaste() {
   pasteBox.focus();
 }
 function closePaste() { pasteSheet.hidden = true; pasteBox.blur(); bumpToolbar(); }
+// sendClipToPC: false means the text didn't go, so the sheet keeps it.
 function sendClipToPC(text) {
-  if (!text) return;
-  if (!isOpen()) return flash('Not sent: not connected to your PC');
+  if (!text) return true;
+  if (!isOpen()) { flash('Not sent: not connected to your PC'); return false; }
   const chars = Array.from(text); // whole characters, so a cut never lands inside an emoji
-  if (chars.length > CLIP_MAX) return flash('Not sent: too long');
-  const CH = 4000, n = Math.ceil(chars.length / CH), id = ++clipOutId, paste = $('pasteAuto').checked;
-  for (let i = 0; i < n; i++) send({ t: 'clip', id, i, n, s: chars.slice(i * CH, (i + 1) * CH).join(''), paste });
+  if (chars.length > CLIP_MAX) { flash('Not sent: too long'); return false; }
+  const n = Math.ceil(chars.length / CHUNK), id = ++clipOutId, paste = $('pasteAuto').checked;
+  for (let i = 0; i < n; i++) {
+    if (!send({ t: 'clip', id, i, n, s: chars.slice(i * CHUNK, (i + 1) * CHUNK).join(''), paste })) { flash('Not sent: try again'); return false; }
+  }
   flash(paste ? 'Pasted on PC' : 'Copied to PC clipboard');
+  return true;
 }
 pasteBox.addEventListener('paste', (e) => {
   const t = e.clipboardData && e.clipboardData.getData('text/plain');
-  if (!t) return; // let it land in the box; Send picks it up
-  e.preventDefault(); sendClipToPC(t); closePaste();
+  if (!t || !sendClipToPC(t)) return; // let it land in the box; Send picks it up
+  e.preventDefault(); closePaste();
 });
-$('pasteSend').onclick = () => { sendClipToPC(pasteBox.value); closePaste(); };
+$('pasteSend').onclick = () => { if (sendClipToPC(pasteBox.value)) closePaste(); };
 $('pasteCancel').onclick = closePaste;
 pasteSheet.addEventListener('click', (e) => { if (e.target === pasteSheet) closePaste(); });
 

@@ -40,12 +40,17 @@ func (p *pointerState) apply(m ctlMsg) {
 	dx, dy, du, dw := m.X-p.x, m.Y-p.y, m.U-p.u, m.W-p.w
 	p.seq, p.x, p.y, p.u, p.w = m.N, m.X, m.Y, m.U, m.W
 	if dx != 0 || dy != 0 {
-		p.move(int32(dx), int32(dy))
+		p.move(toInt32(dx), toInt32(dy))
 	}
 	if du != 0 || dw != 0 {
-		p.scroll(int32(du), int32(dw))
+		p.scroll(toInt32(du), toInt32(dw))
 	}
 }
+
+// toInt32 limits a distance from the phone to a million pixels, more than any
+// desktop has. Go leaves converting a float that doesn't fit undefined: a huge
+// move to the right could come out as one to the left.
+func toInt32(v float64) int32 { return int32(max(-1e6, min(1e6, v))) }
 
 // act does a click or key, then any move that was waiting for it.
 func (p *pointerState) act(do func()) {

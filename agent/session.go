@@ -71,7 +71,7 @@ func (a *rtcAPI) get() (*webrtc.API, error) {
 func newAPI() (*webrtc.API, io.Closer, error) {
 	m, ir, err := mediaSetup()
 	if err != nil {
-		log.Fatal(err)
+		return nil, nil, err
 	}
 	se := webrtc.SettingEngine{}
 	mn, err := newMediaNet()
@@ -128,7 +128,7 @@ type session struct {
 	id           int
 	pc           *webrtc.PeerConnection
 	track        *webrtc.TrackLocalStaticSample
-	ff           string
+	ff, enc      string // FFmpeg's path and the video encoder it uses
 	in           *inputState
 	ptr          *pointerState // pointer moves (pointer.go)
 	unprioritize func()        // ends the Wi-Fi priority (wifi_windows.go); guarded by mu
@@ -138,6 +138,7 @@ type session struct {
 	mu     sync.Mutex
 	dc     *webrtc.DataChannel
 	closed bool
+	ended  atomic.Bool // same as closed, for input: mu can be held while FFmpeg starts
 	frames atomic.Int64
 	bytes  atomic.Int64
 	plis   atomic.Int64
@@ -159,10 +160,11 @@ type session struct {
 	// The encoder starts as soon as the offer arrives, in parallel with the
 	// connection handshake. Frames made before the phone is connected wait in
 	// pending (guarded by writeMu) and go out the moment it is.
-	connected bool
-	pending   []media.Sample
-	offerAt   time.Time
-	shown     bool // first frame delivered (for the log)
+	connected   bool
+	pending     []media.Sample
+	pendingLost bool // too many to keep: a new keyframe is needed once connected
+	offerAt     time.Time
+	shown       bool // first frame delivered (for the log)
 
 	// clipboard (clipsync.go); guarded by mu
 	clipOwnSeq uint32 // clipboard sequence number after we wrote the phone's text
@@ -176,13 +178,16 @@ var (
 	nextID int
 )
 
-func closeCurrent() {
+// replaced is why a session ends when a new connection takes over.
+const replaced = "replaced by a new connection"
+
+func closeCurrent(why string) {
 	curMu.Lock()
 	s := cur
 	cur = nil
 	curMu.Unlock()
 	if s != nil {
-		s.close("replaced/shutdown")
+		s.close(why)
 	}
 }
 
@@ -196,9 +201,9 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	closeCurrent() // one phone at a time: a new connection replaces the old one
 	wakeDisplay()
-	if !ensureEncoder(ff) {
+	enc := ensureEncoder(ff)
+	if enc == "" {
 		http.Error(w, "the PC's screen can't be captured right now (is it locked?)", http.StatusServiceUnavailable)
 		return
 	}
@@ -229,9 +234,21 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	if err := pc.SetRemoteDescription(offer); err != nil {
+		pc.Close()
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if r.Context().Err() != nil { // the phone gave up, and may be connected again already
+		pc.Close()
+		return
+	}
+	// One phone at a time: a new connection replaces the old one. Only now, so an
+	// offer that can't work doesn't end a session that does.
+	closeCurrent(replaced)
 	curMu.Lock()
 	nextID++
-	s := &session{id: nextID, pc: pc, track: track, ff: ff, in: &inputState{}, ptr: &pointerState{move: moveRelative, scroll: wheel}, ladder: buildLadder(), offerAt: time.Now()}
+	s := &session{id: nextID, pc: pc, track: track, ff: ff, enc: enc, in: &inputState{}, ptr: &pointerState{move: moveRelative, scroll: wheel}, ladder: buildLadder(enc), offerAt: time.Now()}
 	link := 0.0
 	if a, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok {
 		link = linkMbps(a.IP)
@@ -244,7 +261,7 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 	cur = s
 	curMu.Unlock()
 	if old != nil { // two offers at the same time
-		old.close("replaced")
+		old.close(replaced)
 	}
 	go s.switchEncoder(s.wantCfg, "phone connecting") // warm up while the handshake runs
 
@@ -291,11 +308,6 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 		dc.OnOpen(func() { s.sendRate() })
 	})
 
-	if err := pc.SetRemoteDescription(offer); err != nil {
-		s.close("bad offer")
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
 	answer, err := pc.CreateAnswer(nil)
 	if err != nil {
 		s.close("answer failed")
@@ -345,9 +357,14 @@ type ctlMsg struct {
 
 func (s *session) handleCtl(dc *webrtc.DataChannel, data []byte) {
 	var m ctlMsg
-	if json.Unmarshal(data, &m) != nil {
+	if s.ended.Load() || json.Unmarshal(data, &m) != nil {
 		return
 	}
+	defer func() {
+		if s.ended.Load() { // it ended meanwhile: this may have pressed something after close let go
+			s.in.releaseAll()
+		}
+	}()
 	switch m.T {
 	case "ping":
 		b, _ := json.Marshal(map[string]any{"t": "pong", "t0": m.T0, "host": float64(time.Now().UnixMicro()) / 1000})
@@ -355,13 +372,13 @@ func (s *session) handleCtl(dc *webrtc.DataChannel, data []byte) {
 	case "p": // pointer and scroll totals (trackpad mode); see pointer.go
 		s.ptr.update(m)
 	case "mv": // relative move in screen pixels (trackpad mode)
-		moveRelative(int32(m.DX), int32(m.DY))
+		moveRelative(toInt32(m.DX), toInt32(m.DY))
 	case "abs": // absolute position, 0..1 over the captured monitor (touch mode)
 		moveAbsolute(m.X, m.Y)
 	case "btn":
 		s.ptr.act(func() { s.in.button(m.B, m.D) })
 	case "wh": // scroll; positive DY = wheel up, positive DX = right
-		wheel(int32(m.DX), int32(m.DY))
+		wheel(toInt32(m.DX), toInt32(m.DY))
 	case "key": // one key down or up
 		s.ptr.act(func() { s.in.key(m.VK, m.D) })
 	case "combo": // press mods + key (or the key for character S), release all
@@ -414,7 +431,8 @@ func (s *session) close(why string) {
 		return
 	}
 	s.closed = true
-	encs := []*encoder{s.live, s.next}
+	s.ended.Store(true)
+	encs, dc := []*encoder{s.live, s.next}, s.dc
 	rung, unprioritize := s.rc.idx, s.unprioritize
 	s.mu.Unlock()
 	log.Printf("[s%d] closing (%s)", s.id, why)
@@ -427,8 +445,18 @@ func (s *session) close(why string) {
 	if unprioritize != nil {
 		unprioritize()
 	}
-	s.pc.Close()
-	s.in.releaseAll() // a press may have arrived in between
+	if why == replaced && dc != nil && dc.SendText(`{"t":"taken"}`) == nil {
+		// Tell the old phone, so it doesn't reconnect and take the PC back. Capture and
+		// input have stopped already, so the new phone doesn't wait for this.
+		go func() {
+			for end := time.Now().Add(time.Second); dc.BufferedAmount() > 0 && time.Now().Before(end); { // until it has arrived
+				time.Sleep(10 * time.Millisecond)
+			}
+			s.pc.Close()
+		}()
+	} else {
+		s.pc.Close()
+	}
 	curMu.Lock()
 	if cur == s {
 		cur = nil

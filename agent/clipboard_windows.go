@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"log"
 	"runtime"
 	"time"
 	"unicode/utf16"
@@ -58,12 +59,13 @@ func openClipboard() bool {
 	return false
 }
 
-// readClipboardText returns the clipboard's text, or ok=false if it holds no text.
+// readClipboardText returns the clipboard's text, or "" if there is none to sync.
+// ok=false means another app holds the clipboard, so it's worth trying again.
 func readClipboardText() (string, bool) {
 	runtime.LockOSThread() // the clipboard is opened and closed per thread
 	defer runtime.UnlockOSThread()
 	if r, _, _ := procIsClipboardFormatAvail.Call(cfUnicodeText); r == 0 {
-		return "", false
+		return "", true
 	}
 	if !openClipboard() {
 		return "", false
@@ -71,24 +73,24 @@ func readClipboardText() (string, bool) {
 	defer procCloseClipboard.Call()
 	h, _, _ := procGetClipboardData.Call(cfUnicodeText)
 	if h == 0 {
-		return "", false
+		return "", true
 	}
 	p, _, _ := procGlobalLock.Call(h)
 	if p == 0 {
-		return "", false
+		return "", true
 	}
 	defer procGlobalUnlock.Call(h)
 	size, _, _ := procGlobalSize.Call(h)
-	n := int(size / 2)
-	if n > maxClipChars+1 {
-		return "", false
-	}
+	n := min(int(size/2), maxClipChars+1) // the memory may be larger than the text in it
 	u := unsafe.Slice((*uint16)(lockedMem(p)), n)
 	for i, c := range u {
 		if c == 0 {
-			u = u[:i]
-			break
+			return string(utf16.Decode(u[:i])), true
 		}
+	}
+	if n > maxClipChars {
+		log.Printf("clipboard too large to send to the phone (over %d characters)", maxClipChars)
+		return "", true
 	}
 	return string(utf16.Decode(u)), true
 }
@@ -97,7 +99,7 @@ func readClipboardText() (string, bool) {
 func writeClipboardText(s string) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	u := utf16.Encode([]rune(s))
+	u := utf16.Encode([]rune(windowsLines(s)))
 	u = append(u, 0)
 	h, _, _ := procGlobalAlloc.Call(gmemMoveable, uintptr(len(u)*2))
 	if h == 0 {

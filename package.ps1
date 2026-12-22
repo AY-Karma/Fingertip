@@ -29,6 +29,11 @@ try {
 } finally { Pop-Location }
 
 Copy-Item $ff "$dir\ffmpeg.exe"   # fingertip.exe looks next to itself first
+# Scoop and Chocolatey put a tiny launcher on the PATH, and "shared" builds need
+# DLLs next to them. Neither works on another PC.
+if ((Get-Item "$dir\ffmpeg.exe").Length -lt 20MB) {
+  throw "$ff is not a complete FFmpeg in one file. Install one with: winget install Gyan.FFmpeg"
+}
 Set-Content -Encoding ascii "$dir\Start Fingertip.cmd" "@echo off`r`ncd /d `"%~dp0`"`r`nfingertip.exe %*`r`npause`r`n"
 
 $zip = "$dist\Fingertip-windows.zip"

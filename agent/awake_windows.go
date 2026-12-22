@@ -63,4 +63,25 @@ func keepAwake() {
 // wakeDisplay turns a sleeping screen on, the way nudging the mouse does.
 func wakeDisplay() {
 	sendMouse(mouseInput{dx: 1, flags: mMove}, mouseInput{dx: -1, flags: mMove})
+	if *flagOutput > 0 {
+		go visitCaptured()
+	}
+}
+
+// visitCaptured shows the cursor on a second monitor for a moment, if it's on
+// another one. A still screen gives the capture its first picture only when
+// something on that screen changes (nudgeUntilFirstFrame).
+func visitCaptured() {
+	m := capturedMonitor()
+	x, y, ok := cursorPos()
+	if !ok || !m.ok() || m.has(x, y) {
+		return
+	}
+	cx, cy := m.pixel(0.5, 0.5)
+	moveTo(cx, cy)
+	time.Sleep(50 * time.Millisecond) // long enough to be captured
+	nx, ny, ok := cursorPos()
+	if ok && nx-cx <= 1 && cx-nx <= 1 && ny-cy <= 1 && cy-ny <= 1 { // nobody moved it meanwhile
+		moveTo(x, y)
+	}
 }

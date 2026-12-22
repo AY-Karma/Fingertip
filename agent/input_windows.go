@@ -4,6 +4,8 @@ import (
 	"log"
 	"os"
 	"sync"
+	"sync/atomic"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -88,13 +90,24 @@ func metric(i uintptr) int32 {
 	return int32(r)
 }
 
+var lastBlocked atomic.Int64 // when logBlocked last wrote, Unix seconds
+
+// logBlocked notes that Windows refused input, at most every 10 s: on the lock
+// screen that happens for every move and scroll.
+func logBlocked(what string, n uintptr, want int, err error) {
+	now, last := time.Now().Unix(), lastBlocked.Load()
+	if now-last >= 10 && lastBlocked.CompareAndSwap(last, now) {
+		log.Printf("SendInput (%s) %d/%d: %v (blocked by an admin window or the lock screen?)", what, n, want, err)
+	}
+}
+
 func sendMouse(in ...mouseInput) {
 	for i := range in {
 		in[i].typ = inputMouse
 	}
 	n, _, err := procSendInput.Call(uintptr(len(in)), uintptr(unsafe.Pointer(&in[0])), unsafe.Sizeof(in[0]))
 	if int(n) != len(in) {
-		log.Printf("SendInput (mouse) %d/%d: %v (blocked by an admin window or the lock screen?)", n, len(in), err)
+		logBlocked("mouse", n, len(in), err)
 	}
 }
 
@@ -107,7 +120,7 @@ func sendKeys(in []keyInput) {
 	}
 	n, _, err := procSendInput.Call(uintptr(len(in)), uintptr(unsafe.Pointer(&in[0])), unsafe.Sizeof(in[0]))
 	if int(n) != len(in) {
-		log.Printf("SendInput (keys) %d/%d: %v (blocked by an admin window or the lock screen?)", n, len(in), err)
+		logBlocked("keys", n, len(in), err)
 	}
 }
 
@@ -120,36 +133,35 @@ func moveTo(px, py int32) {
 	}
 	px = clamp32(px, vx, vx+vw-1)
 	py = clamp32(py, vy, vy+vh-1)
-	ax := (int64(px-vx)*65535 + int64(vw-1)/2) / int64(vw-1)
-	ay := (int64(py-vy)*65535 + int64(vh-1)/2) / int64(vh-1)
-	sendMouse(mouseInput{dx: int32(ax), dy: int32(ay), flags: mMove | mAbsolute | mVirtualDsk})
+	sendMouse(mouseInput{dx: absCoord(px-vx, vw), dy: absCoord(py-vy, vh), flags: mMove | mAbsolute | mVirtualDsk})
+}
+
+func cursorPos() (x, y int32, ok bool) {
+	var p struct{ X, Y int32 }
+	r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&p)))
+	return p.X, p.Y, r != 0
 }
 
 func moveRelative(dx, dy int32) {
-	var p struct{ X, Y int32 }
-	if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&p))); r == 0 {
-		return
+	if x, y, ok := cursorPos(); ok {
+		moveTo(addClamped(x, dx), addClamped(y, dy))
 	}
-	moveTo(p.X+dx, p.Y+dy)
 }
 
-// moveAbsolute: (x, y) in 0..1 over the captured (primary) monitor.
+// moveAbsolute: (x, y) in 0..1 over the captured monitor.
 func moveAbsolute(x, y float64) {
-	w, h := metric(smCXScreen), metric(smCYScreen)
-	moveTo(int32(clampF(x)*float64(w-1)+0.5), int32(clampF(y)*float64(h-1)+0.5))
+	moveTo(capturedMonitor().pixel(x, y))
 }
 
 // cursorNorm: cursor position in 0..1 over the captured monitor.
 func cursorNorm() (float64, float64, bool) {
-	var p struct{ X, Y int32 }
-	if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&p))); r == 0 {
+	px, py, ok := cursorPos()
+	m := capturedMonitor()
+	if !ok || !m.ok() {
 		return 0, 0, false
 	}
-	w, h := metric(smCXScreen), metric(smCYScreen)
-	if w < 2 || h < 2 {
-		return 0, 0, false
-	}
-	return float64(p.X) / float64(w-1), float64(p.Y) / float64(h-1), true
+	x, y := m.norm(px, py)
+	return x, y, true
 }
 
 func wheel(dx, dy int32) {
@@ -191,7 +203,7 @@ func keyEvent(vk uint16, down bool) keyInput {
 // typeText types arbitrary Unicode text, as if pasted key by key.
 func typeText(s string) {
 	var in []keyInput
-	for _, r := range s {
+	for _, r := range oneEnter(s) {
 		if r == '\n' || r == '\r' {
 			in = append(in, keyEvent(vkReturn, true), keyEvent(vkReturn, false))
 			continue
@@ -204,7 +216,8 @@ func typeText(s string) {
 }
 
 // inputState remembers what the phone is holding down, so a dropped
-// connection never leaves a stuck key or button on the PC.
+// connection never leaves a stuck key or button on the PC. It sends while holding
+// mu, or a release at the same moment could reach Windows before the press.
 type inputState struct {
 	mu      sync.Mutex
 	buttons map[string]bool
@@ -224,6 +237,7 @@ func (st *inputState) button(b string, down bool) {
 		return
 	}
 	st.mu.Lock()
+	defer st.mu.Unlock()
 	if st.buttons == nil {
 		st.buttons = map[string]bool{}
 	}
@@ -232,7 +246,6 @@ func (st *inputState) button(b string, down bool) {
 	} else {
 		delete(st.buttons, b)
 	}
-	st.mu.Unlock()
 	sendMouse(mouseInput{flags: f})
 }
 
@@ -241,6 +254,7 @@ func (st *inputState) key(vk uint16, down bool) {
 		return
 	}
 	st.mu.Lock()
+	defer st.mu.Unlock()
 	if st.keys == nil {
 		st.keys = map[uint16]bool{}
 	}
@@ -249,7 +263,6 @@ func (st *inputState) key(vk uint16, down bool) {
 	} else {
 		delete(st.keys, vk)
 	}
-	st.mu.Unlock()
 	sendKeys([]keyInput{keyEvent(vk, down)})
 }
 
@@ -261,12 +274,12 @@ func (st *inputState) combo(mods []uint16, vk uint16, ch string) {
 		r := []rune(ch)[0]
 		u := utf16.Encode([]rune{r})
 		res, _, _ := procVkKeyScanW.Call(uintptr(u[0]))
-		if int16(res) == -1 {
+		key, shift, ok := charKey(r, uint16(res))
+		if !ok {
 			log.Printf("no key for %q on this keyboard layout", ch)
 			return
 		}
-		vk = uint16(res & 0xff)
-		shift := (res >> 8) & 0xff
+		vk = key
 		if shift&1 != 0 && !contains(all, vkShift) {
 			all = append(all, vkShift)
 		}
@@ -293,9 +306,9 @@ func (st *inputState) combo(mods []uint16, vk uint16, ch string) {
 
 func (st *inputState) releaseAll() {
 	st.mu.Lock()
+	defer st.mu.Unlock()
 	btns, keys := st.buttons, st.keys
 	st.buttons, st.keys = nil, nil
-	st.mu.Unlock()
 	for b := range btns {
 		switch b {
 		case "l":
@@ -327,26 +340,6 @@ func contains(s []uint16, v uint16) bool {
 		}
 	}
 	return false
-}
-
-func clamp32(v, lo, hi int32) int32 {
-	if v < lo {
-		return lo
-	}
-	if v > hi {
-		return hi
-	}
-	return v
-}
-
-func clampF(v float64) float64 {
-	if v < 0 {
-		return 0
-	}
-	if v > 1 {
-		return 1
-	}
-	return v
 }
 
 // ---------- process job: ffmpeg dies when the agent dies ----------

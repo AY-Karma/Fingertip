@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/webrtc/v4"
@@ -71,7 +72,7 @@ func (e *encoder) askKeyframe() bool {
 	return err == nil
 }
 
-// The PC's video encoder, picked once at startup: the first of these that works.
+// The PC's video encoder, picked at startup: the first of these that works.
 // Hardware encoders cost almost no CPU; x264 (the CPU) is the fallback for
 // PCs without one, and runs at 30 fps unless -fps says otherwise.
 var encoderKinds = []struct{ id, label string }{
@@ -81,10 +82,8 @@ var encoderKinds = []struct{ id, label string }{
 	{"x264", "CPU (x264, uses more CPU)"},
 }
 
-var chosenEncoder = "nvenc"
-
-func ffmpegArgs(c encCfg) []string {
-	return ffmpegArgsFor(chosenEncoder, c, []string{
+func ffmpegArgs(kind string, c encCfg) []string {
+	return ffmpegArgsFor(kind, c, []string{
 		// FLV is length-prefixed, so each frame is forwarded the moment it is complete.
 		"-flush_packets", "1", "-flvflags", "no_duration_filesize", "-f", "flv", "pipe:1"})
 }
@@ -139,52 +138,106 @@ func ffmpegArgsFor(kind string, c encCfg, output []string) []string {
 	return append(a, output...)
 }
 
-// pickEncoder tries each encoder with one real captured frame and keeps the
-// first that works (about half a second each). It reports false when none does,
-// which also happens while the screen is locked.
-func pickEncoder(ff string) bool {
+// pickEncoder tries each encoder with one real captured frame and returns the
+// first that works (about half a second each), starting with prev if there is
+// one. It returns "" when none does, which also happens while the screen is locked.
+func pickEncoder(ff, prev string) string {
 	want := strings.ToLower(*flagEncoder)
+	var order []string
 	for _, k := range encoderKinds {
-		if want != "auto" && want != k.id {
+		if k.id == prev {
+			order = append([]string{k.id}, order...)
+		} else if want == "auto" || want == k.id {
+			order = append(order, k.id)
+		}
+	}
+	for i, kind := range order {
+		err := tryEncoder(ff, kind)
+		if err != nil {
+			if want != "auto" {
+				log.Printf("encoder %s doesn't work right now: %v", kind, err)
+			}
 			continue
 		}
-		args := ffmpegArgsFor(k.id, encCfg{4000, 30}, []string{"-frames:v", "1", "-f", "null", "-"})
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		out, err := exec.CommandContext(ctx, ff, args...).CombinedOutput()
-		cancel()
-		if err == nil {
-			chosenEncoder = k.id
-			log.Printf("video encoder: %s", k.label)
-			return true
+		// The ones before it may only have failed because the screen was locked until
+		// a moment ago. Ask again, or a PC with a graphics card would stay on the CPU.
+		for _, better := range order[:i] {
+			if tryEncoder(ff, better) == nil {
+				kind = better
+				break
+			}
 		}
-		if want != "auto" {
-			log.Fatalf("encoder %s doesn't work on this PC: %s", k.id, strings.TrimSpace(string(out)))
+		for _, k := range encoderKinds {
+			if k.id == kind {
+				log.Printf("video encoder: %s", k.label)
+			}
 		}
+		return kind
 	}
-	if want != "auto" {
-		log.Fatalf("unknown -encoder %q (use auto, nvenc, amf, qsv or x264)", want)
+	return ""
+}
+
+func tryEncoder(ff, kind string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	go func() { // a still screen gives no frame until something moves (see nudgeUntilFirstFrame)
+		for wait := time.Second; ; wait = 300 * time.Millisecond {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(wait):
+				wakeDisplay()
+			}
+		}
+	}()
+	args := ffmpegArgsFor(kind, encCfg{4000, 30}, []string{"-frames:v", "1", "-f", "null", "-"})
+	out, err := exec.CommandContext(ctx, ff, args...).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w %s", err, strings.TrimSpace(string(out)))
 	}
-	return false
+	return nil
 }
 
 var (
-	encoderMu sync.Mutex
-	encoderOK bool
+	pickMu        sync.Mutex             // held while encoders are tried
+	chosenEncoder atomic.Pointer[string] // nil until one has worked
 )
 
-// ensureEncoder picks the encoder if that hasn't worked yet.
-func ensureEncoder(ff string) bool {
-	encoderMu.Lock()
-	defer encoderMu.Unlock()
-	if !encoderOK {
-		encoderOK = pickEncoder(ff)
+// ensureEncoder returns the PC's encoder, picking it if that hasn't worked yet.
+func ensureEncoder(ff string) string {
+	if k := chosenEncoder.Load(); k != nil {
+		return *k
 	}
-	return encoderOK
+	pickMu.Lock()
+	defer pickMu.Unlock()
+	if k := chosenEncoder.Load(); k != nil { // picked while waiting
+		return *k
+	}
+	k := pickEncoder(ff, "")
+	if k != "" {
+		chosenEncoder.Store(&k)
+	}
+	return k
+}
+
+// repickEncoder checks the encoder again after capture kept failing: a dock or a
+// switch of graphics card can take it away. Connections don't wait for it. They
+// go on with the old one until another is known to work, because the usual cause
+// is a UAC prompt or the lock screen, and that passes by itself.
+func repickEncoder(ff string) {
+	old := chosenEncoder.Load()
+	if old == nil || strings.ToLower(*flagEncoder) != "auto" || !pickMu.TryLock() {
+		return
+	}
+	defer pickMu.Unlock()
+	if k := pickEncoder(ff, *old); k != "" {
+		chosenEncoder.Store(&k)
+	}
 }
 
 // parseKbps reads "20M", "8000k" or "8000000".
-func parseKbps(s string) int {
-	s = strings.TrimSpace(s)
+func parseKbps(text string) (int, error) {
+	s := strings.TrimSpace(text)
 	mult := 0.001
 	switch {
 	case strings.HasSuffix(s, "M"), strings.HasSuffix(s, "m"):
@@ -193,18 +246,19 @@ func parseKbps(s string) int {
 		mult, s = 1, s[:len(s)-1]
 	}
 	v, err := strconv.ParseFloat(s, 64)
-	if err != nil || v <= 0 {
-		log.Fatalf("bad -bitrate %q (use e.g. 20M)", *flagBitrate)
+	if v *= mult; err != nil || !(v >= 100 && v <= 1e6) { // also catches "20", which means 20 bits, and NaN
+		return 0, fmt.Errorf("bad -bitrate %q (use e.g. 20M)", text)
 	}
-	return int(v * mult)
+	return int(v), nil
 }
 
 // buildLadder: the quality steps the stream can move between. Resolution stays
 // 1440p; only the bitrate drops, and on the last step the frame rate halves so
 // each frame still gets enough bits to stay sharp.
-func buildLadder() []encCfg {
-	top, fps := parseKbps(*flagBitrate), *flagFPS
-	if chosenEncoder == "x264" && !flagSet("fps") {
+func buildLadder(kind string) []encCfg {
+	top, _ := parseKbps(*flagBitrate) // checked at startup
+	fps := *flagFPS
+	if kind == "x264" && !flagSet("fps") {
 		fps = 30 // encoding on the CPU: half the frames, a quarter of the work of NVENC's 60
 	}
 	l := []encCfg{{top, fps}}
@@ -219,7 +273,8 @@ func buildLadder() []encCfg {
 		l = append(l, encCfg{k, fps})
 	}
 	if fps >= 40 {
-		l = append(l, encCfg{max(1500, l[len(l)-1].kbps*2/3), fps / 2})
+		last := l[len(l)-1].kbps
+		l = append(l, encCfg{min(last, max(1500, last*2/3)), fps / 2})
 	}
 	return l
 }
@@ -320,17 +375,23 @@ func (s *session) startLocked(why string) {
 		return // setScreen starts it when the picture is wanted again
 	}
 	e := &encoder{cfg: s.wantCfg, started: time.Now()}
-	cmd := exec.Command(s.ff, ffmpegArgs(e.cfg)...)
+	cmd := exec.Command(s.ff, ffmpegArgs(s.enc, e.cfg)...)
 	cmd.Stderr = &prefixWriter{p: fmt.Sprintf("[s%d ffmpeg] ", s.id)}
 	out, err := cmd.StdoutPipe()
-	if err == nil && canAskKeyframe(chosenEncoder) {
+	if err == nil && canAskKeyframe(s.enc) {
 		e.stdin, err = cmd.StdinPipe()
 	}
 	if err == nil {
 		err = cmd.Start()
 	}
 	if err != nil {
+		if out != nil {
+			out.Close()
+		}
 		log.Printf("[s%d] ffmpeg: %v", s.id, err)
+		if s.live == nil { // nothing is streaming, so nobody else would try again
+			s.captureFailedLocked(err)
+		}
 		return
 	}
 	attachToJob(cmd.Process) // ffmpeg dies with the agent
@@ -374,6 +435,7 @@ func (s *session) nudgeUntilFirstFrame(e *encoder) {
 
 func (s *session) runEncoder(e *encoder, out io.Reader) {
 	err := pumpFLV(out, func(au []byte) { s.onFrame(e, au) })
+	e.cmd.Process.Kill() // still running if its output made no sense; Wait would never return
 	e.cmd.Wait()
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -386,8 +448,12 @@ func (s *session) runEncoder(e *encoder, out io.Reader) {
 	if s.closed || s.screenOff || s.live != nil || s.next != nil {
 		return // stopped or replaced on purpose, or a replacement is already starting
 	}
-	// The stream died on its own (e.g. the display mode changed). Start it
-	// again, unless it keeps failing.
+	s.captureFailedLocked(err)
+}
+
+// captureFailedLocked deals with a stream that died on its own (e.g. the display
+// mode changed). It starts it again, unless it keeps failing.
+func (s *session) captureFailedLocked(err error) {
 	now := time.Now()
 	s.failures = append(s.failures, now)
 	for len(s.failures) > 0 && now.Sub(s.failures[0]) > 20*time.Second {
@@ -396,6 +462,7 @@ func (s *session) runEncoder(e *encoder, out io.Reader) {
 	if len(s.failures) >= 3 {
 		log.Printf("[s%d] capture keeps stopping (%v); disconnecting so the phone reconnects", s.id, err)
 		go s.close("capture failed")
+		go repickEncoder(s.ff)
 		return
 	}
 	s.startLocked(fmt.Sprintf("capture stopped (%v), restarting", err))
@@ -415,7 +482,7 @@ func (s *session) onFrame(e *encoder, au []byte) {
 			s.startLocked("catching up")
 		}
 	}
-	live := s.live == e
+	live := s.live == e && !s.closed
 	dc := s.dc
 	s.mu.Unlock()
 	if old != nil {
@@ -429,7 +496,8 @@ func (s *session) onFrame(e *encoder, au []byte) {
 	}
 	now := time.Now()
 	s.lastFrame.Store(now.UnixNano())
-	if len(au) > 4 && au[4]&0x1f == 7 { // only keyframes start with an SPS
+	key := len(au) > 4 && au[4]&0x1f == 7 // only keyframes start with an SPS
+	if key {
 		s.lastIDR.Store(now.UnixNano())
 	}
 	var since time.Duration // the frame before this one
@@ -438,10 +506,14 @@ func (s *session) onFrame(e *encoder, au []byte) {
 	}
 	s.lastWrite = now
 	if !s.connected { // handshake still running: hold the frames (from the newest keyframe on)
-		if switched {
-			s.pending = s.pending[:0]
+		if switched || key {
+			s.pending, s.pendingLost = s.pending[:0], false
+		} else if len(s.pending) >= 240 {
+			// Every frame builds on the ones before it, so a gap would show as a garbled
+			// picture. Drop them all; markConnected asks for a keyframe instead.
+			s.pending, s.pendingLost = nil, true
 		}
-		if len(s.pending) < 240 {
+		if !s.pendingLost {
 			s.pending = append(s.pending, media.Sample{Data: au, Duration: since})
 		}
 		return
@@ -625,6 +697,9 @@ func (s *session) markConnected() {
 		log.Printf("[s%d] first frame out %d ms after the phone asked", s.id, time.Since(s.offerAt).Milliseconds())
 	}
 	s.pending, s.connected = nil, true
+	if s.pendingLost {
+		s.requestKeyframe("the handshake took long")
+	}
 }
 
 // sendRate tells the phone the current quality step (for the stats and the yellow dot).
@@ -635,6 +710,6 @@ func (s *session) sendRate() {
 	if dc == nil || live == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
 		return
 	}
-	b, _ := json.Marshal(map[string]any{"t": "rate", "kbps": live.cfg.kbps, "fps": live.cfg.fps, "top": s.ladder[0].kbps, "enc": chosenEncoder})
+	b, _ := json.Marshal(map[string]any{"t": "rate", "kbps": live.cfg.kbps, "fps": live.cfg.fps, "top": s.ladder[0].kbps, "enc": s.enc})
 	dc.SendText(string(b))
 }

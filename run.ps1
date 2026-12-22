@@ -17,8 +17,14 @@ function Install-WithWinget($id, $what) {
     throw "$what is missing and winget isn't available. Install $what yourself, then run this again."
   }
   Write-Host "Installing $what (one time)..."
-  winget install --id $id -e --accept-source-agreements --accept-package-agreements
+  winget install --id $id -e --source winget --accept-source-agreements --accept-package-agreements
+  $script:wingetCode = $LASTEXITCODE   # not 0 when it's already there, so the caller looks for the tool itself
   Update-PathFromRegistry
+}
+
+function Get-NotFoundMessage($what) {
+  if ($wingetCode) { return "$what could not be installed (winget error $wingetCode, see above). Install $what yourself, then run this again." }
+  "$what still not found. Open a new terminal and run this again."
 }
 
 function Find-Go {
@@ -38,15 +44,17 @@ function Find-FFmpeg {
 function Stop-Fingertip {
   # Only this folder's copy. Its FFmpeg stops with it.
   Get-Process fingertip -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | ForEach-Object {
-    Stop-Process -Id $_.Id -Force
+    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue   # it may have just stopped by itself
     $_.WaitForExit(5000) | Out-Null
   }
 }
 
-function Enable-Autostart($ffmpeg, $extra) {
+function Enable-Autostart($extra) {
   # conhost --headless runs a console program without any window.
   $quoted = @($extra | Where-Object { $_ } | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } })
-  $argLine = "--headless `"$exe`" -background -ffmpeg `"$ffmpeg`" $($quoted -join ' ')".Trim()
+  # No -ffmpeg: Fingertip finds it in the same places at every start. A path kept
+  # here would stop working when an FFmpeg update moves it to a new folder.
+  $argLine = "--headless `"$exe`" -background $($quoted -join ' ')".Trim()
   $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument $argLine
   # Checks every minute while you're signed in, so it starts within a minute of
   # sign-in and comes back if it ever stops. A check does nothing if it's running.
@@ -86,14 +94,14 @@ $go = Find-Go
 if (-not $go -and -not (Test-Path $exe)) {
   Install-WithWinget 'GoLang.Go' 'Go'
   $go = Find-Go
-  if (-not $go) { throw 'Go still not found. Open a new terminal and run this again.' }
+  if (-not $go) { throw (Get-NotFoundMessage 'Go') }
 }
 
 $ff = Find-FFmpeg
 if (-not $ff) {
   Install-WithWinget 'Gyan.FFmpeg' 'FFmpeg'
   $ff = Find-FFmpeg
-  if (-not $ff) { throw 'FFmpeg still not found. Open a new terminal and run this again.' }
+  if (-not $ff) { throw (Get-NotFoundMessage 'FFmpeg') }
 }
 
 # Build next to the running copy, so a failed build doesn't leave you without one.
@@ -103,7 +111,10 @@ if ($go) {
   Push-Location "$PSScriptRoot\agent"
   try {
     & $go build -trimpath -ldflags '-s -w' -o $new .   # without debug tables, a third smaller
-    if ($LASTEXITCODE -ne 0) { throw 'go build failed. A copy that was already running still is.' }
+    if ($LASTEXITCODE -ne 0) {
+      Remove-Item $new -Force -ErrorAction SilentlyContinue
+      throw 'go build failed. A copy that was already running still is.'
+    }
   } finally { Pop-Location }
 } else {
   Write-Host 'Go not found; running the existing fingertip.exe without rebuilding.'
@@ -114,12 +125,12 @@ if ($go) {
 Stop-Fingertip
 if ($go) {
   for ($try = 1; ; $try++) {   # antivirus or OneDrive may hold the file for a moment
-    try { Move-Item $new $exe -Force; break } catch { if ($try -ge 10) { throw }; Start-Sleep -Milliseconds 500 }
+    try { Move-Item $new $exe -Force; break } catch { if ($try -ge 10) { throw }; Start-Sleep -Milliseconds 500; Stop-Fingertip }   # autostart may have brought it back
   }
 }
 
 if ($autostart -eq 'on') {
-  Enable-Autostart $ff $rest
+  Enable-Autostart $rest
   Write-Host 'Autostart is on. Fingertip runs hidden now and after every sign-in.'
   Write-Host 'Tap the Fingertip icon on your phone to connect. To stop: fingertip autostart off'
   return

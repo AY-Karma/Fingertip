@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/mdp/qrterminal/v3"
@@ -65,14 +66,20 @@ func main() {
 	if *flagBackgrnd {
 		logToFile()
 	}
+	if err := checkFlags(); err != nil { // now, not when the first phone connects
+		log.Fatal(err)
+	}
 	// Take the port first: a second copy stops here, before it touches the screen.
 	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", *flagHTTP))
 	if err != nil {
 		log.Fatalf("port %d busy (is another copy running?): %v", *flagHTTP, err)
 	}
 	ff := findFFmpeg()
-	if !ensureEncoder(ff) {
+	if ensureEncoder(ff) == "" {
 		if !*flagBackgrnd {
+			if want := strings.ToLower(*flagEncoder); want != "auto" {
+				log.Fatalf("encoder %s doesn't work on this PC right now (see above); leave out -encoder to let Fingertip pick one", want)
+			}
 			log.Fatal("no video encoder works on this PC (not even x264); is the screen captureable? Try updating graphics drivers")
 		}
 		log.Print("can't capture the screen yet; trying again when a phone connects")
@@ -103,7 +110,9 @@ func main() {
 		handleOffer(w, r, rtc, ff)
 	})
 
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute}
+	// ReadTimeout ends a request whose body never arrives. It stops counting once the
+	// body is in, so it doesn't limit how long an offer takes to answer.
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: time.Minute}
 	go func() { log.Fatal(srv.Serve(&localListener{Listener: ln})) }()
 
 	fmt.Println()
@@ -124,14 +133,36 @@ func main() {
 			fmt.Printf("  other address: http://%s:%d/?k=%s  (%s)\n", ip.ip, *flagHTTP, token, ip.name)
 		}
 	}
-	fmt.Println("  Keep the phone on 5 GHz Wi-Fi. Ctrl+C to stop.")
+	fmt.Println("  Use the Wi-Fi band (2.4 or 5 GHz) with the stronger signal. Ctrl+C to stop.")
 	fmt.Println("===================================================")
 
 	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt)
+	// On Windows, SIGTERM is the window being closed, signing out or shutting down.
+	// All of them must let go of keys and buttons the phone holds.
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	<-sig
 	log.Printf("shutting down")
-	closeCurrent()
+	closeCurrent("shutdown")
+}
+
+// checkFlags finds settings that could never work.
+func checkFlags() error {
+	if _, err := parseKbps(*flagBitrate); err != nil {
+		return err
+	}
+	if *flagFPS < 1 || *flagFPS > 1000 {
+		return fmt.Errorf("bad -fps %d (use e.g. 60)", *flagFPS)
+	}
+	want := strings.ToLower(*flagEncoder)
+	for _, k := range encoderKinds {
+		if want == k.id {
+			return nil
+		}
+	}
+	if want != "auto" {
+		return fmt.Errorf("unknown -encoder %q (use auto, nvenc, amf, qsv or x264)", *flagEncoder)
+	}
+	return nil
 }
 
 // logToFile keeps a small log for the copy that runs without a window.
@@ -165,10 +196,34 @@ func loadToken(fresh bool) string {
 	cfg.Token = hex.EncodeToString(b)
 	os.MkdirAll(dir, 0o700)
 	out, _ := json.MarshalIndent(cfg, "", "  ")
-	if err := os.WriteFile(path, out, 0o600); err != nil {
+	if err := writeFileSafely(path, out); err != nil {
 		log.Printf("could not save pairing key (%v); phones must re-pair next run", err)
 	}
 	return cfg.Token
+}
+
+// writeFileSafely writes next to the file and then swaps, so a crash or power cut
+// leaves the old file or the new one, never half of it.
+func writeFileSafely(path string, b []byte) error {
+	tmp := path + ".new"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }
 
 type lanIP struct {
