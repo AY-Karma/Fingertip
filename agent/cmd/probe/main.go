@@ -8,6 +8,10 @@
 // With -full it also checks the reliability features: a keyframe request (PLI)
 // gets a fresh keyframe, bad connection reports lower the bitrate, and the
 // clipboard syncs both ways (this replaces the PC clipboard's text).
+//
+// With -touch it checks that the pointer lands exactly where it should: the four
+// corners of the captured screen, and single steps away from two of them. It
+// takes about 5 s, never clicks, and puts the cursor back. Don't move the mouse.
 package main
 
 import (
@@ -32,6 +36,7 @@ func main() {
 	dur := flag.Duration("d", 4*time.Second, "receive duration")
 	full := flag.Bool("full", false, "also test keyframe requests, adaptive bitrate and clipboard sync")
 	screen := flag.Bool("screen", false, "also test turning the picture off and on")
+	touch := flag.Bool("touch", false, "also test where the pointer lands (moves the cursor, never clicks)")
 	flag.Parse()
 
 	// 1. An unpaired client must be refused.
@@ -55,6 +60,7 @@ func main() {
 	var rates []string
 	var frameTimes []time.Time
 	var clips []string
+	var at [2]float64 // the cursor, as the agent last reported it
 	dc.OnOpen(func() {
 		for i := 0; i < 5; i++ {
 			dc.SendText(fmt.Sprintf(`{"t":"ping","t0":%d}`, time.Now().UnixMilli()))
@@ -68,6 +74,7 @@ func main() {
 		var p struct {
 			T         string
 			S         string
+			X, Y      float64
 			Kbps, Fps int
 		}
 		json.Unmarshal(m.Data, &p)
@@ -77,6 +84,7 @@ func main() {
 			pongs++
 		case "cur":
 			curs++
+			at = [2]float64{p.X, p.Y}
 		case "rate":
 			rates = append(rates, fmt.Sprintf("%d kbps @ %d", p.Kbps, p.Fps))
 		case "clip":
@@ -156,6 +164,13 @@ func main() {
 		dc.SendText(`{"t":"screen","d":true}`)
 		fmt.Printf("screen on again:  %d frames in 3 s (want >= 1)\n", count(3*time.Second))
 	}
+	if *touch && curs == 0 {
+		fmt.Println("pointer:          skipped, the agent never said where the cursor is")
+	} else if *touch {
+		mu.Unlock()
+		checkPointer(func(s string) { dc.SendText(s) }, func() [2]float64 { mu.Lock(); defer mu.Unlock(); return at })
+		mu.Lock()
+	}
 	if !*full {
 		return
 	}
@@ -213,6 +228,48 @@ func main() {
 	got := len(clips) > 0 && clips[len(clips)-1] == tag+"-to-phone"
 	mu.Unlock()
 	fmt.Printf("clipboard to phone: %v (want true)\n", got)
+}
+
+// checkPointer moves the cursor with the phone's messages and compares where the
+// agent then says it is. One pixel off shows in the 5 decimals it reports.
+func checkPointer(send func(string), at func() [2]float64) {
+	start := at()
+	if start[0] < 0 || start[0] > 1 || start[1] < 0 || start[1] > 1 {
+		fmt.Println("pointer:          skipped, the cursor is on another monitor and couldn't be put back. Move it to the captured one")
+		return
+	}
+	// arrives waits until the cursor is where ok wants it.
+	arrives := func(ok func([2]float64) bool) bool {
+		for range 50 {
+			if ok(at()) {
+				return true
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return false
+	}
+	goTo := func(x, y float64) bool {
+		send(fmt.Sprintf(`{"t":"abs","x":%.5f,"y":%.5f}`, x, y))
+		return arrives(func(p [2]float64) bool { return p == [2]float64{x, y} })
+	}
+	for _, c := range [][2]float64{{0, 0}, {1, 0}, {1, 1}, {0, 1}} {
+		ok := goTo(c[0], c[1])
+		fmt.Printf("pointer corner:   %v,%v exact: %v (want true)\n", c[0], c[1], ok)
+	}
+	for _, d := range []float64{1, -1} {
+		corner := (1 - d) / 2 // from the top left, then from the bottom right
+		goTo(corner, corner)
+		steps := 0
+		for range 60 {
+			was := at()
+			send(fmt.Sprintf(`{"t":"mv","dx":%v,"dy":%v}`, d, d))
+			if arrives(func(p [2]float64) bool { return (p[0]-was[0])*d > 0 && (p[1]-was[1])*d > 0 }) {
+				steps++
+			}
+		}
+		fmt.Printf("1 px steps:       %d of 60 moved the pointer, from corner %v,%v (want 60)\n", steps, corner, corner)
+	}
+	fmt.Printf("pointer put back: %v (want true)\n", goTo(start[0], start[1]))
 }
 
 // isSPS reports whether an H.264 RTP payload carries an SPS (single NAL or STAP-A).

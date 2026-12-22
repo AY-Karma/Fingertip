@@ -6,6 +6,7 @@ package main
 
 import (
 	"runtime"
+	"sync"
 	"time"
 	"unsafe"
 
@@ -68,20 +69,35 @@ func wakeDisplay() {
 	}
 }
 
+var (
+	visitMu   sync.Mutex // held during a visit
+	lastVisit time.Time
+)
+
 // visitCaptured shows the cursor on a second monitor for a moment, if it's on
 // another one. A still screen gives the capture its first picture only when
-// something on that screen changes (nudgeUntilFirstFrame).
+// something on that screen changes (nudgeUntilFirstFrame, which asks every
+// 100 ms). It never touches the cursor while a mouse button is down.
 func visitCaptured() {
-	m := capturedMonitor()
-	x, y, ok := cursorPos()
-	if !ok || !m.ok() || m.has(x, y) {
+	if !visitMu.TryLock() {
+		return // a second visit would take the first one's spot for the cursor's own
+	}
+	defer visitMu.Unlock()
+	if time.Since(lastVisit) < 500*time.Millisecond {
 		return
 	}
+	m := capturedMonitor()
+	x, y, ok := cursorPos()
+	if !ok || !m.ok() || m.has(x, y) || mouseHeld() {
+		return
+	}
+	lastVisit = time.Now()
 	cx, cy := m.pixel(0.5, 0.5)
 	moveTo(cx, cy)
 	time.Sleep(50 * time.Millisecond) // long enough to be captured
 	nx, ny, ok := cursorPos()
-	if ok && nx-cx <= 1 && cx-nx <= 1 && ny-cy <= 1 && cy-ny <= 1 { // nobody moved it meanwhile
+	moved := nx-cx > 1 || cx-nx > 1 || ny-cy > 1 || cy-ny > 1
+	if ok && !moved && !mouseHeld() {
 		moveTo(x, y)
 	}
 }

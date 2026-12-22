@@ -126,11 +126,16 @@ func (s *session) prioritize() {
 // or 0 if Windows doesn't say. ip is the PC's address on that network, IPv4 or
 // IPv6 (iPhones often load the page over IPv6).
 func linkMbps(ip net.IP) float64 {
+	family := uint32(windows.AF_INET6)
+	if ip.To4() != nil {
+		family = windows.AF_INET
+	}
 	size := uint32(16 << 10)
 	for range 3 {
 		buf := make([]byte, size)
 		first := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0]))
-		err := windows.GetAdaptersAddresses(windows.AF_UNSPEC, windows.GAA_FLAG_SKIP_ANYCAST|windows.GAA_FLAG_SKIP_MULTICAST|windows.GAA_FLAG_SKIP_DNS_SERVER, 0, first, &size)
+		err := windows.GetAdaptersAddresses(family, windows.GAA_FLAG_SKIP_ANYCAST|windows.GAA_FLAG_SKIP_MULTICAST|
+			windows.GAA_FLAG_SKIP_DNS_SERVER|windows.GAA_FLAG_SKIP_FRIENDLY_NAME, 0, first, &size)
 		if err == windows.ERROR_BUFFER_OVERFLOW {
 			continue
 		}

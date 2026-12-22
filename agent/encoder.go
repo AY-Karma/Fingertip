@@ -49,12 +49,18 @@ func (c encCfg) quality() (picture, colour int) {
 	return 29 + int(math.Round(2.5*steps)), -max(0, int(math.Round(9-2.3*steps)))
 }
 
-type encoder struct {
+type encoder struct { // cfg is fixed, the rest guarded by the session's mu
 	cfg     encCfg
-	cmd     *exec.Cmd
+	cmd     *exec.Cmd // nil until it has started
 	stdin   io.Writer // takes keyframe requests; nil if this encoder can't
 	jumps   int       // keyframes asked for so far
 	started time.Time
+}
+
+func (e *encoder) kill() {
+	if e != nil && e.cmd != nil && e.cmd.Process != nil {
+		e.cmd.Process.Kill()
+	}
 }
 
 // keyframeArgs let askKeyframe work. FFmpeg looks at its input 10 times a second
@@ -151,18 +157,22 @@ func pickEncoder(ff, prev string) string {
 			order = append(order, k.id)
 		}
 	}
-	for i, kind := range order {
+	var again []string // failed to capture, which says nothing about the encoder
+	for _, kind := range order {
 		err := tryEncoder(ff, kind)
 		if err != nil {
 			if want != "auto" {
 				log.Printf("encoder %s doesn't work right now: %v", kind, err)
 			}
+			if strings.Contains(err.Error(), "ddagrab") { // FFmpeg names the capture filter then
+				again = append(again, kind)
+			}
 			continue
 		}
-		// The ones before it may only have failed because the screen was locked until
-		// a moment ago. Ask again, or a PC with a graphics card would stay on the CPU.
-		for _, better := range order[:i] {
-			if tryEncoder(ff, better) == nil {
+		// The screen may have been locked until a moment ago. Ask again before settling
+		// for the CPU, or a PC with a graphics card would stay on it.
+		for _, better := range again {
+			if kind == "x264" && tryEncoder(ff, better) == nil {
 				kind = better
 				break
 			}
@@ -362,64 +372,91 @@ func (s *session) setScreen(on bool) {
 		return
 	}
 	log.Printf("[s%d] screen turned off: capture stopped", s.id)
-	for _, e := range []*encoder{s.live, s.next} {
-		if e != nil {
-			e.cmd.Process.Kill()
-		}
-	}
+	s.live.kill()
+	s.next.kill()
 	s.live, s.next = nil, nil
 }
 
+// startLocked reserves the place for the next encoder and starts it in the
+// background. Starting a program takes Windows tens of ms, and every frame of the
+// running stream needs s.mu.
 func (s *session) startLocked(why string) {
 	if s.screenOff {
 		return // setScreen starts it when the picture is wanted again
 	}
-	e := &encoder{cfg: s.wantCfg, started: time.Now()}
-	cmd := exec.Command(s.ff, ffmpegArgs(s.enc, e.cfg)...)
-	cmd.Stderr = &prefixWriter{p: fmt.Sprintf("[s%d ffmpeg] ", s.id)}
-	out, err := cmd.StdoutPipe()
-	if err == nil && canAskKeyframe(s.enc) {
-		e.stdin, err = cmd.StdinPipe()
-	}
-	if err == nil {
-		err = cmd.Start()
-	}
-	if err != nil {
-		if out != nil {
-			out.Close()
-		}
-		log.Printf("[s%d] ffmpeg: %v", s.id, err)
-		if s.live == nil { // nothing is streaming, so nobody else would try again
-			s.captureFailedLocked(err)
-		}
-		return
-	}
-	attachToJob(cmd.Process) // ffmpeg dies with the agent
-	e.cmd = cmd
+	e := &encoder{cfg: s.wantCfg}
 	s.next = e
 	s.lastSwitch = time.Now()
-	log.Printf("[s%d] encoder %s (%s)", s.id, e.cfg, why)
-	go s.runEncoder(e, out)
-	go s.nudgeUntilFirstFrame(e)
-	time.AfterFunc(4*time.Second, func() { // a replacement that never delivers a frame is dropped
-		s.mu.Lock()
-		stuck := s.next == e
-		if stuck {
-			s.next = nil
+	starting.Add(1)
+	go s.launch(e, why)
+}
+
+// starting counts the FFmpegs being started, so that quitting can wait for them
+// (main.go): one that starts at that moment isn't in the job object yet.
+var starting sync.WaitGroup
+
+// launch starts FFmpeg for e and reads it until it ends.
+func (s *session) launch(e *encoder, why string) {
+	cmd, stdin, out, err := startFFmpeg(s.ff, ffmpegArgs(s.enc, e.cfg), canAskKeyframe(s.enc), &prefixWriter{p: fmt.Sprintf("[s%d ffmpeg] ", s.id)})
+	starting.Done()
+	if err != nil {
+		log.Printf("[s%d] ffmpeg: %v", s.id, err)
+		s.encoderEnded(e, err)
+		return
+	}
+	s.mu.Lock()
+	wanted := s.next == e && !s.closed // the phone may have left or turned the picture off meanwhile
+	if wanted {
+		e.cmd, e.stdin, e.started = cmd, stdin, time.Now()
+		s.lastSwitch = e.started
+	}
+	s.mu.Unlock()
+	if wanted {
+		log.Printf("[s%d] encoder %s (%s)", s.id, e.cfg, why)
+		go s.nudgeUntilFirstFrame(e)
+		time.AfterFunc(4*time.Second, func() { // a replacement that never delivers a frame is dropped
+			s.mu.Lock()
+			stuck := s.next == e
+			if stuck {
+				s.next = nil
+			}
+			s.mu.Unlock()
+			if stuck {
+				log.Printf("[s%d] new encoder gave no picture; keeping the old one", s.id)
+				cmd.Process.Kill()
+			}
+		})
+		err = pumpFLV(out, func(au []byte) { s.onFrame(e, au) })
+	}
+	cmd.Process.Kill() // still running if its output made no sense; Wait would never return
+	cmd.Wait()
+	s.encoderEnded(e, err)
+}
+
+// startFFmpeg is a variable so that tests can make it slow.
+var startFFmpeg = func(ff string, args []string, commands bool, stderr io.Writer) (cmd *exec.Cmd, stdin io.Writer, out io.ReadCloser, err error) {
+	cmd = exec.Command(ff, args...)
+	cmd.Stderr = stderr
+	if out, err = cmd.StdoutPipe(); err != nil {
+		return
+	}
+	if commands {
+		if stdin, err = cmd.StdinPipe(); err != nil {
+			out.Close()
+			return
 		}
-		s.mu.Unlock()
-		if stuck {
-			log.Printf("[s%d] new encoder gave no picture; keeping the old one", s.id)
-			cmd.Process.Kill()
-		}
-	})
+	}
+	if err = cmd.Start(); err == nil {
+		attachToJob(cmd.Process) // ffmpeg dies with the agent
+	}
+	return
 }
 
 // nudgeUntilFirstFrame moves the mouse 1 px and back until the new encoder has a
 // picture. On a completely still screen Windows gives the capture no first frame
 // until something changes, and the phone would stay black.
 func (s *session) nudgeUntilFirstFrame(e *encoder) {
-	for range 37 { // until startLocked gives up on it, 4 s after the start
+	for range 37 { // until launch gives up on it, 4 s after the start
 		time.Sleep(100 * time.Millisecond)
 		s.mu.Lock()
 		waiting := s.next == e && !s.closed
@@ -433,10 +470,7 @@ func (s *session) nudgeUntilFirstFrame(e *encoder) {
 	}
 }
 
-func (s *session) runEncoder(e *encoder, out io.Reader) {
-	err := pumpFLV(out, func(au []byte) { s.onFrame(e, au) })
-	e.cmd.Process.Kill() // still running if its output made no sense; Wait would never return
-	e.cmd.Wait()
+func (s *session) encoderEnded(e *encoder, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.next == e {
@@ -485,9 +519,7 @@ func (s *session) onFrame(e *encoder, au []byte) {
 	live := s.live == e && !s.closed
 	dc := s.dc
 	s.mu.Unlock()
-	if old != nil {
-		old.cmd.Process.Kill()
-	}
+	old.kill()
 	if switched && dc != nil {
 		s.sendRate()
 	}
@@ -546,13 +578,16 @@ func (s *session) writeFrame(au []byte, since time.Duration) error {
 // that's too full; on Wi-Fi, delay usually climbs before packets are lost.
 // Step down fast (after 2 bad seconds, or at once when it's severe) and step
 // up slowly (after several clean seconds of real traffic), waiting longer
-// each time a step up turns out to be too much.
+// each time a step up turns out to be too much. Only that step has to wait
+// longer; the ones below it are known to fit.
 
 type rateCtl struct {
 	idx      int
 	bad      int
 	goodBusy float64
-	upWait   int // clean busy seconds needed before trying the next step up
+	upWait   int // clean busy seconds needed before trying tooMuch again
+	tried    int // upWait when the last step up was made
+	tooMuch  int // the last step that a step up showed to be too much
 	lastUp   time.Time
 	lastDown time.Time
 	rtts     []float64
@@ -636,7 +671,7 @@ func (rc *rateCtl) update(q quality, ladder []encCfg, settling bool, now time.Ti
 		rc.bad = 0
 	}
 	if (severe || rc.bad >= 2) && rc.idx < len(ladder)-1 {
-		step := 1
+		step, from := 1, rc.idx
 		if severe || long {
 			step = 2
 		}
@@ -650,7 +685,7 @@ func (rc *rateCtl) update(q quality, ladder []encCfg, settling bool, now time.Ti
 		}
 		rc.bad = 0
 		if now.Sub(rc.lastUp) < 20*time.Second { // that step up was too much: wait longer next time
-			rc.upWait = min(rc.upWait*2, 120)
+			rc.upWait, rc.tooMuch = min(rc.tried*2, 120), from
 		}
 		rc.lastDown = now
 		return fmt.Sprintf("Wi-Fi struggling: loss %.1f%%, resends %.1f%%, delay +%.0f ms, buffer %.0f ms, freezes %.0f",
@@ -664,11 +699,16 @@ func (rc *rateCtl) update(q quality, ladder []encCfg, settling bool, now time.Ti
 	case !good:
 		rc.goodBusy = 0
 	} // seconds with nothing sent (still screen) neither count nor reset
-	if rc.idx > 0 && rc.goodBusy >= float64(rc.upWait) {
+	wait := rc.upWait
+	if rc.idx-1 > rc.tooMuch { // below the step that failed there's no reason to wait long
+		wait = min(wait, 6)
+	}
+	if rc.idx > 0 && rc.goodBusy >= float64(wait) {
+		rc.tried = rc.upWait
 		rc.idx--
 		rc.goodBusy = 0
 		rc.lastUp = now
-		if now.Sub(rc.lastDown) > time.Minute {
+		if rc.idx <= rc.tooMuch && now.Sub(rc.lastDown) > time.Minute {
 			rc.upWait = max(6, rc.upWait/2)
 		}
 		return "Wi-Fi clear, stepping up"

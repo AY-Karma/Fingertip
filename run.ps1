@@ -110,7 +110,7 @@ if ($go) {
   if (Test-Path $exe) { Copy-Item $exe $new -Force }   # lets Go skip the work when nothing changed
   Push-Location "$PSScriptRoot\agent"
   try {
-    & $go build -trimpath -ldflags '-s -w' -o $new .   # without debug tables, a third smaller
+    & $go build -trimpath -buildvcs=false -ldflags '-s -w' -o $new .   # no debug tables: a third smaller; no Git details: no new build after each commit
     if ($LASTEXITCODE -ne 0) {
       Remove-Item $new -Force -ErrorAction SilentlyContinue
       throw 'go build failed. A copy that was already running still is.'

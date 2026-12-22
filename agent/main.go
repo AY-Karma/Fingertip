@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -12,6 +13,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -20,6 +22,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -65,6 +68,8 @@ func main() {
 	initDPI()
 	if *flagBackgrnd {
 		logToFile()
+	} else {
+		log.SetOutput(newConsoleLog(os.Stderr))
 	}
 	if err := checkFlags(); err != nil { // now, not when the first phone connects
 		log.Fatal(err)
@@ -143,6 +148,7 @@ func main() {
 	<-sig
 	log.Printf("shutting down")
 	closeCurrent("shutdown")
+	starting.Wait()
 }
 
 // checkFlags finds settings that could never work.
@@ -163,6 +169,48 @@ func checkFlags() error {
 		return fmt.Errorf("unknown -encoder %q (use auto, nvenc, amf, qsv or x264)", *flagEncoder)
 	}
 	return nil
+}
+
+// consoleLog writes the log without ever holding up the stream. While somebody
+// has text selected in a Windows console, writing to it blocks, and with it
+// everything that wants to log.
+type consoleLog struct {
+	lines chan logLine
+	stuck atomic.Bool
+}
+
+type logLine struct {
+	text []byte
+	done chan struct{}
+}
+
+func newConsoleLog(w io.Writer) *consoleLog {
+	c := &consoleLog{lines: make(chan logLine, 1000)}
+	go func() {
+		for l := range c.lines {
+			w.Write(l.text)
+			c.stuck.Store(false)
+			close(l.done)
+		}
+	}()
+	return c
+}
+
+func (c *consoleLog) Write(b []byte) (int, error) {
+	l := logLine{bytes.Clone(b), make(chan struct{})}
+	select {
+	case c.lines <- l:
+	default:
+		return len(b), nil // blocked for very long: drop it
+	}
+	if !c.stuck.Load() { // normally wait, so that log.Fatal's last words get out
+		select {
+		case <-l.done:
+		case <-time.After(50 * time.Millisecond):
+			c.stuck.Store(true)
+		}
+	}
+	return len(b), nil
 }
 
 // logToFile keeps a small log for the copy that runs without a window.

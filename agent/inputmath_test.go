@@ -2,7 +2,9 @@ package main
 
 import (
 	"math"
+	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 func TestAbsCoord(t *testing.T) {
@@ -79,5 +81,33 @@ func TestLineEnds(t *testing.T) {
 	}
 	if got := windowsLines("a\nb\r\n\nc"); got != "a\r\nb\r\n\r\nc" {
 		t.Errorf("windowsLines: %q", got)
+	}
+}
+
+func TestTextParts(t *testing.T) {
+	for _, c := range []struct {
+		s     string
+		sizes []int
+	}{
+		{"", nil},
+		{"abcd", []int{4}},
+		{"abcde", []int{4, 1}},
+		{"abc🙂🙂", []int{3, 4}},
+		{strings.Repeat("🙂", 4), []int{4, 4}},
+	} {
+		got := ""
+		parts := textParts(c.s, 4)
+		if len(parts) != len(c.sizes) {
+			t.Fatalf("%q: %d parts", c.s, len(parts))
+		}
+		for i, p := range parts {
+			if len(p) != c.sizes[i] {
+				t.Errorf("%q: part %d has %d units", c.s, i, len(p))
+			}
+			got += string(utf16.Decode(p))
+		}
+		if got != c.s {
+			t.Errorf("%q became %q", c.s, got)
+		}
 	}
 }

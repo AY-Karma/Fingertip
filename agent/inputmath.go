@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 	"strings"
+	"unicode/utf16"
 )
 
 // The arithmetic behind the mouse and keyboard input in input_windows.go.
@@ -64,6 +65,23 @@ func charKey(r rune, res uint16) (vk, mods uint16, ok bool) {
 
 // oneEnter makes every line end a single "\n", so "\r\n" isn't typed as two Enters.
 func oneEnter(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
+
+// textParts turns s into UTF-16 in parts of at most n units, never cutting a
+// character that takes two.
+func textParts(s string, n int) (parts [][]uint16) {
+	u := utf16.Encode([]rune(s))
+	for len(u) > n {
+		cut := n
+		if utf16.IsSurrogate(rune(u[cut-1])) && u[cut-1] < 0xdc00 {
+			cut--
+		}
+		parts, u = append(parts, u[:cut]), u[cut:]
+	}
+	if len(u) > 0 {
+		parts = append(parts, u)
+	}
+	return parts
+}
 
 // windowsLines makes every line end "\r\n", which Windows expects of clipboard
 // text. Phones send "\n", and older programs then show one long line.

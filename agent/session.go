@@ -28,6 +28,7 @@ import (
 	"github.com/pion/interceptor/pkg/nack"
 	"github.com/pion/interceptor/pkg/report"
 	"github.com/pion/rtcp"
+	"github.com/pion/transport/v5"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 )
@@ -41,6 +42,34 @@ type rtcAPI struct {
 	api   *webrtc.API
 	mux   io.Closer
 	addrs string
+	conns []transport.UDPConn // the mux's sockets
+}
+
+// alive tells whether the sockets still work. Pion stops for good at the first
+// error on one and closes it, for example when the network adapter is reset.
+// With the same address afterwards nothing else would show it, and no phone
+// could connect until Fingertip is restarted.
+func (a *rtcAPI) alive() bool {
+	for _, c := range a.conns {
+		if c.SetWriteDeadline(time.Time{}) != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// socketList remembers the sockets Pion opens.
+type socketList struct {
+	transport.Net
+	conns []transport.UDPConn
+}
+
+func (l *socketList) ListenUDP(network string, addr *net.UDPAddr) (transport.UDPConn, error) {
+	c, err := l.Net.ListenUDP(network, addr)
+	if err == nil {
+		l.conns = append(l.conns, c)
+	}
+	return c, err
 }
 
 func (a *rtcAPI) get() (*webrtc.API, error) {
@@ -52,35 +81,36 @@ func (a *rtcAPI) get() (*webrtc.API, error) {
 	}
 	sort.Strings(ips)
 	addrs := strings.Join(ips, " ")
-	if a.api != nil && addrs == a.addrs {
+	if a.api != nil && addrs == a.addrs && a.alive() {
 		return a.api, nil
 	}
 	if a.mux != nil {
-		log.Printf("network changed, now on %s", addrs)
+		log.Printf("network changed or restarted, now on %s", addrs)
 		a.mux.Close()
 		a.api, a.mux = nil, nil
 	}
-	api, mux, err := newAPI()
+	api, mux, conns, err := newAPI()
 	if err != nil {
 		return nil, err
 	}
-	a.api, a.mux, a.addrs = api, mux, addrs
+	a.api, a.mux, a.addrs, a.conns = api, mux, addrs, conns
 	return api, nil
 }
 
-func newAPI() (*webrtc.API, io.Closer, error) {
+func newAPI() (*webrtc.API, io.Closer, []transport.UDPConn, error) {
 	m, ir, err := mediaSetup()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	se := webrtc.SettingEngine{}
 	mn, err := newMediaNet()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	udpMux, err := ice.NewMultiUDPMuxFromPort(*flagUDP, ice.UDPMuxFromPortWithNetworks(ice.NetworkTypeUDP4), ice.UDPMuxFromPortWithNet(mn))
+	socks := &socketList{Net: mn}
+	udpMux, err := ice.NewMultiUDPMuxFromPort(*flagUDP, ice.UDPMuxFromPortWithNetworks(ice.NetworkTypeUDP4), ice.UDPMuxFromPortWithNet(socks))
 	if err != nil {
-		return nil, nil, fmt.Errorf("UDP port %d busy (is another copy running?): %w", *flagUDP, err)
+		return nil, nil, nil, fmt.Errorf("UDP port %d busy (is another copy running?): %w", *flagUDP, err)
 	}
 	se.SetICEUDPMux(udpMux)
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
@@ -88,7 +118,7 @@ func newAPI() (*webrtc.API, io.Closer, error) {
 	// Notice a phone that vanished without saying bye (app frozen, Wi-Fi gone)
 	// within ~3 s instead of ~5 s, so the PC stops capturing sooner.
 	se.SetICETimeouts(3*time.Second, 6*time.Second, time.Second)
-	return webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(ir), webrtc.WithSettingEngine(se)), udpMux, nil
+	return webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(ir), webrtc.WithSettingEngine(se)), udpMux, socks.conns, nil
 }
 
 // mediaSetup lists the codecs and the per-packet helpers. Pion's defaults also
@@ -201,6 +231,15 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	link := make(chan float64, 1) // asking Windows takes a few ms, so do it next to the rest
+	go func() {
+		a, _ := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
+		if a == nil {
+			link <- 0
+			return
+		}
+		link <- linkMbps(a.IP)
+	}()
 	wakeDisplay()
 	enc := ensureEncoder(ff)
 	if enc == "" {
@@ -246,20 +285,17 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 	// One phone at a time: a new connection replaces the old one. Only now, so an
 	// offer that can't work doesn't end a session that does.
 	closeCurrent(replaced)
+	mbps := <-link
 	curMu.Lock()
 	nextID++
 	s := &session{id: nextID, pc: pc, track: track, ff: ff, enc: enc, in: &inputState{}, ptr: &pointerState{move: moveRelative, scroll: wheel}, ladder: buildLadder(enc), offerAt: time.Now()}
-	link := 0.0
-	if a, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr); ok {
-		link = linkMbps(a.IP)
-	}
-	s.rc = rateCtl{idx: max(min(startRung(), len(s.ladder)-1), linkRung(s.ladder, link)), upWait: 6}
+	s.rc = rateCtl{idx: max(min(startRung(), len(s.ladder)-1), linkRung(s.ladder, mbps)), upWait: 6}
 	s.wantCfg = s.ladder[s.rc.idx]
-	log.Printf("[s%d] the PC's link sends at %.0f Mbit/s", s.id, link)
 	s.screenOff = r.Header.Get("X-Screen") == "off"
 	old := cur
 	cur = s
 	curMu.Unlock()
+	log.Printf("[s%d] the PC's link sends at %.0f Mbit/s", s.id, mbps)
 	if old != nil { // two offers at the same time
 		old.close(replaced)
 	}
@@ -432,16 +468,13 @@ func (s *session) close(why string) {
 	}
 	s.closed = true
 	s.ended.Store(true)
-	encs, dc := []*encoder{s.live, s.next}, s.dc
+	live, next, dc := s.live, s.next, s.dc // one that is still starting sees closed and stops itself
 	rung, unprioritize := s.rc.idx, s.unprioritize
 	s.mu.Unlock()
 	log.Printf("[s%d] closing (%s)", s.id, why)
 	s.in.releaseAll() // never leave a key or mouse button stuck down
-	for _, e := range encs {
-		if e != nil && e.cmd.Process != nil {
-			e.cmd.Process.Kill()
-		}
-	}
+	live.kill()
+	next.kill()
 	if unprioritize != nil {
 		unprioritize()
 	}
@@ -599,7 +632,11 @@ func (w *prefixWriter) Write(b []byte) (int, error) {
 
 func findFFmpeg() string {
 	if *flagFFmpeg != "" {
-		return *flagFFmpeg
+		if _, err := exec.LookPath(*flagFFmpeg); err == nil { // a path, or a name to find in PATH
+			return *flagFFmpeg
+		}
+		// Autostart keeps the path from when it was turned on, and an update of FFmpeg can move it.
+		log.Printf("no ffmpeg at %s, looking in the usual places", *flagFFmpeg)
 	}
 	// A portable copy next to fingertip.exe wins (see package.ps1), then PATH, then WinGet.
 	if exe, err := os.Executable(); err == nil {

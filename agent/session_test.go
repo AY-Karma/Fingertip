@@ -3,15 +3,20 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -42,6 +47,7 @@ func init() {
 					os.Exit(0)
 				}
 				f.Close()
+				os.Stderr.WriteString("[Parsed_ddagrab_0 @ 0] no capture\n")
 				os.Exit(1)
 			}
 		}
@@ -65,7 +71,8 @@ func captureSession(t *testing.T, ff string) *session {
 		t.Fatal(err)
 	}
 	cfg := encCfg{20000, 60}
-	s := &session{pc: pc, ff: ff, enc: "x264", in: &inputState{}, ladder: []encCfg{cfg}, wantCfg: cfg}
+	track, _ := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264}, "video", "fingertip")
+	s := &session{pc: pc, track: track, ff: ff, enc: "x264", in: &inputState{}, ladder: []encCfg{cfg}, wantCfg: cfg}
 	t.Cleanup(func() { s.close("test over") })
 	return s
 }
@@ -110,6 +117,115 @@ func TestPendingFrames(t *testing.T) {
 	s.markConnected()
 	if !strings.Contains(typed.String(), "csetpts") {
 		t.Error("no keyframe asked for once connected")
+	}
+}
+
+// slowStart makes starting FFmpeg take as long as Windows with a virus scanner
+// can, and returns the FFmpegs that were started.
+func slowStart(t *testing.T, d time.Duration) (started func() []*exec.Cmd) {
+	real := startFFmpeg
+	var mu sync.Mutex
+	var cmds []*exec.Cmd
+	startFFmpeg = func(ff string, args []string, commands bool, stderr io.Writer) (*exec.Cmd, io.Writer, io.ReadCloser, error) {
+		time.Sleep(d)
+		cmd, in, out, err := real(ff, args, commands, stderr)
+		mu.Lock()
+		cmds = append(cmds, cmd)
+		mu.Unlock()
+		return cmd, in, out, err
+	}
+	t.Cleanup(func() { starting.Wait(); startFFmpeg = real })
+	return func() []*exec.Cmd {
+		starting.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		return cmds
+	}
+}
+
+// Starting the next FFmpeg must not hold up the frames of the running one.
+func TestSwitchDoesNotStall(t *testing.T) {
+	t.Setenv("FAKE_FFMPEG", "silent")
+	slowStart(t, 200*time.Millisecond)
+	s := captureSession(t, os.Args[0])
+	e := &encoder{}
+	s.live, s.connected, s.shown = e, true, true
+	go s.switchEncoder(encCfg{10000, 60}, "test")
+	var worst time.Duration
+	for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+		t0 := time.Now()
+		s.onFrame(e, []byte{0, 0, 0, 1, 0x41, 1})
+		worst = max(worst, time.Since(t0))
+	}
+	t.Logf("longest wait for a frame: %v", worst)
+	if worst > 100*time.Millisecond {
+		t.Error("frames waited for FFmpeg to start")
+	}
+}
+
+// Whatever happens while FFmpeg is starting, none may be left running unused.
+func TestStopWhileStarting(t *testing.T) {
+	t.Setenv("FAKE_FFMPEG", "silent")
+	started := slowStart(t, 100*time.Millisecond)
+	gone := func(n int) {
+		t.Helper()
+		all := started()
+		if len(all) != n {
+			t.Fatalf("%d started, want %d", len(all), n)
+		}
+		for _, c := range all {
+			waitFor(t, "FFmpeg to stop", func() bool { return errors.Is(c.Process.Signal(os.Kill), os.ErrProcessDone) })
+		}
+	}
+	s := captureSession(t, os.Args[0])
+	s.switchEncoder(s.wantCfg, "test")
+	s.close("left at once")
+	gone(1)
+
+	s = captureSession(t, os.Args[0])
+	s.switchEncoder(s.wantCfg, "test")
+	s.switchEncoder(encCfg{5000, 60}, "changed at once") // waits for the first one's picture
+	s.setScreen(false)
+	s.setScreen(true)
+	started()
+	s.mu.Lock()
+	e := s.next
+	ok := e != nil && e.cmd != nil && e.cfg.kbps == 5000 && s.live == nil && len(s.failures) == 0
+	s.mu.Unlock()
+	if !ok {
+		t.Error("the picture didn't come back on")
+	}
+	s.close("done")
+	gone(3)
+}
+
+// A dead media socket must be replaced, or no phone could connect again.
+func TestSocketReplaced(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("not on loopback, so Windows Firewall would ask")
+	}
+	defer func(p int) { *flagUDP = p }(*flagUDP)
+	c, err := net.ListenUDP("udp4", &net.UDPAddr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	*flagUDP = c.LocalAddr().(*net.UDPAddr).Port
+	c.Close()
+	rtc := &rtcAPI{}
+	a, err := rtc.get()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { rtc.mux.Close() }()
+	if b, _ := rtc.get(); b != a {
+		t.Error("made again for no reason")
+	}
+	if len(rtc.conns) == 0 {
+		t.Skip("no network")
+	}
+	rtc.conns[0].Close() // what Pion does after a read error
+	if b, err := rtc.get(); err != nil || b == a || !rtc.alive() {
+		t.Errorf("still on the dead socket (%v)", err)
 	}
 }
 
@@ -284,5 +400,79 @@ func TestHugeMoves(t *testing.T) {
 		if got := toInt32(v); got != want {
 			t.Errorf("%g became %d", v, got)
 		}
+	}
+}
+
+func TestFindFFmpeg(t *testing.T) {
+	defer func(f string) { *flagFFmpeg = f }(*flagFFmpeg)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ffmpeg.exe")
+	if err := os.WriteFile(path, nil, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	for _, given := range []string{path, "ffmpeg.exe"} { // both as given
+		if *flagFFmpeg = given; findFFmpeg() != given {
+			t.Errorf("-ffmpeg %s gave %s", given, findFFmpeg())
+		}
+	}
+	if err := os.Rename(path, filepath.Join(dir, "ffmpeg")); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" { // PATH finds only .exe there
+		return
+	}
+	if *flagFFmpeg = path; findFFmpeg() != filepath.Join(dir, "ffmpeg") {
+		t.Errorf("a moved ffmpeg wasn't found: %s", findFFmpeg())
+	}
+}
+
+// Selecting text in the console blocks writing to it. The stream must go on.
+func TestBlockedConsole(t *testing.T) {
+	r, w := io.Pipe() // blocks until somebody reads
+	c := newConsoleLog(w)
+	t0 := time.Now()
+	for i := range 100 {
+		c.Write([]byte{byte(i)})
+	}
+	if d := time.Since(t0); d > time.Second {
+		t.Errorf("logging took %v", d)
+	}
+	got := make([]byte, 100)
+	io.ReadFull(r, got)
+	for i := range got {
+		if got[i] != byte(i) {
+			t.Fatalf("line %d is missing or out of order", i)
+		}
+	}
+}
+
+// On a link that never carries the top step, the picture should sit on the best
+// one that fits and only rarely try the top again: each try costs seconds of lag.
+func TestSteadyLinkSettles(t *testing.T) {
+	ladder := []encCfg{{20000, 60}, {14000, 60}, {10000, 60}, {7000, 60}}
+	rc := rateCtl{upWait: 6}
+	now, tries, best, switched := time.Now(), 0, 0, -9
+	const secs = 3600
+	for i := range secs {
+		kbps := float64(ladder[rc.idx].kbps)
+		q := quality{Pk: 1500, Rtt: 5, Jb: 20, Kbps: min(kbps, 17000), Sent: kbps}
+		if kbps > 17000 {
+			q.Rtt, q.Nk, q.Kbps = 300, 300, 15000
+		}
+		if rc.idx == 1 {
+			best++
+		}
+		was := rc.idx
+		if rc.update(q, ladder, i-switched < 2, now.Add(time.Duration(i)*time.Second)) != "" {
+			switched = i
+			if rc.idx == 0 && was > 0 {
+				tries++
+			}
+		}
+	}
+	t.Logf("%d tries in an hour, %d%% of the time on the best step", tries, best*100/secs)
+	if tries > 32 || best < secs*85/100 {
+		t.Error("too restless")
 	}
 }

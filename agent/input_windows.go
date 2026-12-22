@@ -16,6 +16,7 @@ var (
 	user32                 = windows.NewLazySystemDLL("user32.dll")
 	procSendInput          = user32.NewProc("SendInput")
 	procGetCursorPos       = user32.NewProc("GetCursorPos")
+	procGetAsyncKeyState   = user32.NewProc("GetAsyncKeyState")
 	procGetSystemMetrics   = user32.NewProc("GetSystemMetrics")
 	procMapVirtualKeyW     = user32.NewProc("MapVirtualKeyW")
 	procVkKeyScanW         = user32.NewProc("VkKeyScanW")
@@ -111,9 +112,10 @@ func sendMouse(in ...mouseInput) {
 	}
 }
 
-func sendKeys(in []keyInput) {
+// sendKeys reports whether Windows took all of them.
+func sendKeys(in []keyInput) bool {
 	if len(in) == 0 {
-		return
+		return true
 	}
 	for i := range in {
 		in[i].typ = inputKeyboard
@@ -121,7 +123,9 @@ func sendKeys(in []keyInput) {
 	n, _, err := procSendInput.Call(uintptr(len(in)), uintptr(unsafe.Pointer(&in[0])), unsafe.Sizeof(in[0]))
 	if int(n) != len(in) {
 		logBlocked("keys", n, len(in), err)
+		return false
 	}
+	return true
 }
 
 // moveTo puts the cursor at physical pixel (px, py) on the virtual desktop.
@@ -140,6 +144,16 @@ func cursorPos() (x, y int32, ok bool) {
 	var p struct{ X, Y int32 }
 	r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&p)))
 	return p.X, p.Y, r != 0
+}
+
+// mouseHeld reports whether any mouse button is down, on the PC or from the phone.
+func mouseHeld() bool {
+	for _, vk := range []uintptr{1, 2, 4, 5, 6} { // left, right, middle, and the two side buttons
+		if r, _, _ := procGetAsyncKeyState.Call(vk); r&0x8000 != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func moveRelative(dx, dy int32) {
@@ -200,19 +214,25 @@ func keyEvent(vk uint16, down bool) keyInput {
 	return keyInput{vk: vk, scan: uint16(scan), flags: f}
 }
 
-// typeText types arbitrary Unicode text, as if pasted key by key.
+// typeText types arbitrary Unicode text, as if pasted key by key. Long text goes
+// in parts with a short wait, because Windows drops what doesn't fit its queue.
 func typeText(s string) {
-	var in []keyInput
-	for _, r := range oneEnter(s) {
-		if r == '\n' || r == '\r' {
-			in = append(in, keyEvent(vkReturn, true), keyEvent(vkReturn, false))
-			continue
+	for i, part := range textParts(oneEnter(s), 2000) {
+		if i > 0 {
+			time.Sleep(50 * time.Millisecond)
 		}
-		for _, u := range utf16.Encode([]rune{r}) {
+		in := make([]keyInput, 0, 2*len(part))
+		for _, u := range part {
+			if u == '\n' || u == '\r' {
+				in = append(in, keyEvent(vkReturn, true), keyEvent(vkReturn, false))
+				continue
+			}
 			in = append(in, keyInput{scan: u, flags: kUnicode}, keyInput{scan: u, flags: kUnicode | kUp})
 		}
+		if !sendKeys(in) {
+			return // the rest would continue in the wrong place
+		}
 	}
-	sendKeys(in)
 }
 
 // inputState remembers what the phone is holding down, so a dropped

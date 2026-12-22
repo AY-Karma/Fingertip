@@ -24,7 +24,7 @@ New-Item -ItemType Directory -Force $dir | Out-Null
 
 Push-Location "$PSScriptRoot\agent"
 try {
-  & $go build -trimpath -ldflags '-s -w' -o "$dir\fingertip.exe" .
+  & $go build -trimpath -buildvcs=false -ldflags '-s -w' -o "$dir\fingertip.exe" .
   if ($LASTEXITCODE -ne 0) { throw 'go build failed' }
 } finally { Pop-Location }
 

@@ -54,7 +54,7 @@ function renderStatus() {
 
 // ---------- connection ----------
 let appBuild = null; // the PC's app version this page was loaded with
-let pc = null, dc = null, ptrDc = null, retry = 0, retryTimer = 0, pingTimer = 0, statsTimer = 0, wakeLock = null, sessionId = '', offerReq = null;
+let pc = null, dc = null, ptrDc = null, retry = 0, retryTimer = 0, joinTimer = 0, pingTimer = 0, statsTimer = 0, wakeLock = null, sessionId = '', offerReq = null;
 const S = { rtt: 0, rttMax: 0, pings: [], weak: 0, // pings: when the unanswered ones went out
   rate: null, stuck: 0, since: 0 };
 
@@ -144,25 +144,31 @@ async function connect() {
     const problem = r.ok ? '' : (await r.text()).trim();
     if (myPc !== pc) return;
     if (r.status === 401) { setStatus('This phone is not paired. Scan the QR code shown on your PC.'); return; }
-    if (problem) { setStatus('Your PC says: ' + problem); scheduleRetry(); return; }
+    if (problem) { setStatus('Your PC says: ' + problem); scheduleRetry(5000); return; }
     sessionId = r.headers.get('X-Session') || '';
     // The PC was restarted with a newer phone app: load it.
     const build = r.headers.get('X-Build');
     if (build && appBuild && build !== appBuild) { teardown(true); location.reload(); return; }
     appBuild = appBuild || build;
     await myPc.setRemoteDescription(await r.json());
+    // The PC answered, but nothing gets through: the browser itself takes half a minute to say so.
+    if (myPc === pc) joinTimer = setTimeout(() => { if (myPc.connectionState !== 'connected') scheduleRetry(); }, OFFER_MS);
   } catch (err) {
     if (myPc === pc) { setStatus("Can't reach your PC. Is Fingertip running, and are you on the same Wi-Fi?"); scheduleRetry(); }
   } finally { clearTimeout(limit); }
 }
 
 function stopRetry() { clearTimeout(retryTimer); retryTimer = 0; }
-function scheduleRetry() {
+function scheduleRetry(most = 2000) {
   if (retryTimer || document.hidden) return; // one lost connection is reported in several ways
-  const wait = Math.min(5000, 500 * 2 ** retry++);
+  const wait = Math.min(most, 500 * 2 ** retry++);
   if (!statusText) setStatus('Reconnecting…');
   retryTimer = setTimeout(connect, wait);
 }
+// The Wi-Fi is back: don't sit out the wait, or a request sent into the old network.
+addEventListener('online', () => {
+  if (pc && pc.connectionState !== 'connected' && !document.hidden) { retry = 0; connect(); }
+});
 
 // Another device connected to the PC. Don't reconnect by itself: the two would
 // take the PC from each other forever. A tap (see surface.onclick) takes it back.
@@ -178,7 +184,7 @@ function onTaken() {
 // background: tell the PC to stop capturing right away, by the data channel
 // and, in case iOS freezes the page before that gets out, by a beacon.
 function teardown(leaving = false) {
-  clearInterval(pingTimer); clearInterval(statsTimer);
+  clearInterval(pingTimer); clearInterval(statsTimer); clearTimeout(joinTimer);
   if (dc && dc.readyState === 'open') { try { dc.send('{"t":"release"}'); if (leaving) dc.send('{"t":"bye"}'); } catch {} }
   if (leaving && pc && sessionId && navigator.sendBeacon) {
     try { navigator.sendBeacon(`/bye?k=${encodeURIComponent(pairKey)}&s=${sessionId}`); } catch {}
@@ -310,11 +316,12 @@ const btnFit = $('btnFit');
 const EDGE_SNAP = 6; // points: a touch this close to (or past) the picture's edge hits the PC's edge pixel
 const view = {
   z: 1, px: 0, py: 0, cw: 0, ch: 0,
+  W: 0, H: 0,                 // the page's size at the last layout
   ax: 0, ay: 0, aw: 1, ah: 1, // the safe area the picture lives in
   shown: '',                  // the transform on screen now
   layout() {
     const vw = video.videoWidth || 16, vh = video.videoHeight || 9;
-    const W = innerWidth, H = innerHeight, ins = safeInsets();
+    const W = this.W = innerWidth, H = this.H = innerHeight, ins = safeInsets();
     this.ax = ins.l; this.ay = ins.t; this.aw = Math.max(1, W - ins.l - ins.r); this.ah = Math.max(1, H - ins.t - ins.b);
     const s = Math.min(this.aw / vw, this.ah / vh);
     this.cw = vw * s; this.ch = vh * s;
@@ -356,7 +363,7 @@ const view = {
     // Only in Trackpad mode. In Touch mode and Zoom mode you point at the picture
     // yourself, and moving it under your finger sends taps and drags astray.
     if (this.z <= 1.01 || gesture.pinching || zoomMode || cfg.mode === 'touch') return;
-    const W = innerWidth, H = innerHeight;
+    const { W, H } = this; // asking the browser here would make it redo the layout
     const X = this.px + this.z * x * this.cw, Y = this.py + this.z * y * this.ch;
     const mx = W * 0.22, my = H * 0.22;
     if (X < mx) this.px += mx - X; else if (X > W - mx) this.px -= X - (W - mx);
@@ -378,7 +385,10 @@ tapStart.onclick = startVideo;
 video.addEventListener('playing', () => { tapStart.hidden = true; });
 video.addEventListener('loadedmetadata', () => view.layout());
 video.addEventListener('resize', () => view.layout());
-addEventListener('resize', () => view.layout());
+addEventListener('resize', () => {
+  view.layout();
+  for (const ms of [100, 500]) setTimeout(() => view.layout(), ms); // right after a rotation iOS may still give the old size
+});
 
 // ---------- pointer output ----------
 // The first move in a screen frame goes out at once. Any more in the same frame
@@ -387,7 +397,7 @@ addEventListener('resize', () => view.layout());
 // can't hold the pointer up. The last one is repeated in case it was the lost one.
 const out = {
   mx: 0, my: 0, wx: 0, wy: 0, raf: 0,
-  n: 0, acts: 0, tx: 0, ty: 0, tu: 0, tw: 0, again: 0, // messages, clicks and keys, totals, repeat timer
+  n: 0, sure: 0, acts: 0, tx: 0, ty: 0, tu: 0, tw: 0, again: 0, // messages, last one sent surely, clicks and keys, totals, repeat timer
   move(dx, dy) { this.mx += dx; this.my += dy; this.kick(); },
   wheel(dx, dy) { this.wx += dx; this.wy += dy; this.kick(); },
   kick() {
@@ -413,8 +423,8 @@ const out = {
     clearTimeout(this.again);
     if (times) this.again = setTimeout(() => { this.post(); this.repeat(times - 1); }, 40);
   },
-  settle() { this.flush(); if (this.n) send(this.totals()); }, // surely there before what comes next
-  reset() { clearTimeout(this.again); this.n = this.acts = this.tx = this.ty = this.tu = this.tw = 0; },
+  settle() { this.flush(); if (this.n > this.sure && send(this.totals())) this.sure = this.n; }, // surely there before what comes next
+  reset() { clearTimeout(this.again); this.n = this.sure = this.acts = this.tx = this.ty = this.tu = this.tw = 0; },
 };
 function button(b, d) { if (d) endWord(); out.settle(); send({ t: 'btn', b, d }); } // flush: press and let go where the pointer ended up
 function click(b) { button(b, true); button(b, false); }
@@ -483,6 +493,7 @@ function zoomTouch(type, e) {
 surface.onclick = () => { if (takenOver) { retry = 0; connect(); } };
 surface.addEventListener('touchstart', (e) => {
   if (takenOver) return; // let the browser make a click of it
+  if (retryTimer && retry > 1) { retry = 0; connect(); } // waiting between tries: a touch means now
   e.preventDefault();
   cancelAnimationFrame(momentum); momentum = 0;
   if (!$('keys').hidden && !kbdOpen) showKeys(false); // back on the screen: close the Keys bar
@@ -844,11 +855,9 @@ $('btnZoom').onclick = () => setZoomMode(!zoomMode);
 function placeHandle() {
   const hd = $('handle'), W = innerWidth, H = innerHeight;
   const rightGap = W - (view.ax + (view.aw + view.cw) / 2); // black bar right of the fitted picture
-  hd.style.right = hd.style.bottom = '';
-  if (rightGap >= hd.offsetWidth + 8) {
-    hd.style.right = Math.max(4, (rightGap - hd.offsetWidth) / 2) + 'px';
-    hd.style.bottom = Math.round(H * 0.18) + 'px'; // below the notch, clear of the rounded corner
-  }
+  const w = hd.offsetWidth, beside = rightGap >= w + 8;
+  hd.style.right = beside ? Math.max(4, (rightGap - w) / 2) + 'px' : '';
+  hd.style.bottom = beside ? Math.round(H * 0.18) + 'px' : ''; // below the notch, clear of the rounded corner
 }
 $('handle').onclick = () => { if (!$('toolbar').classList.toggle('hidden')) bumpToolbar(); };
 
