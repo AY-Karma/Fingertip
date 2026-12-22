@@ -176,7 +176,8 @@ type session struct {
 	// encoder (encoder.go); guarded by mu
 	live, next *encoder // streaming now / starting up to replace it
 	wantCfg    encCfg
-	screenOff  bool // the phone wants input only, no picture (setScreen)
+	screenOff  bool          // the phone wants input only, no picture (setScreen)
+	start      ffmpegStarter // set by tests only
 	lastSwitch time.Time
 	failures   []time.Time
 	keyframes  int

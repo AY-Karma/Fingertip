@@ -1,12 +1,12 @@
+/* Black, white and greys. The only colour is the amber warning dot. */
 :root {
-  --bg: #000;
-  --glass: rgba(28, 30, 36, 0.62);
-  --bar: rgba(28, 30, 36, 0.9); /* no blur: over live video it would be redone every frame */
-  --glass-hi: rgba(60, 64, 74, 0.9);
-  --line: rgba(255, 255, 255, 0.12);
-  --text: #f2f3f5;
-  --muted: #a3a8b3;
-  --accent: #5b9cff;
+  --bar: rgba(18, 18, 20, 0.92); /* no blur: over live video it would be redone every frame */
+  --card: #141416;
+  --fill: rgba(255, 255, 255, 0.1);
+  --fill-hi: rgba(255, 255, 255, 0.18);
+  --line: rgba(255, 255, 255, 0.1);
+  --text: #f5f5f7;
+  --muted: #a1a1a8;
   --warn: #ffb020;
   --safe-b: env(safe-area-inset-bottom, 0px);
   --safe-l: env(safe-area-inset-left, 0px);
@@ -15,12 +15,14 @@
 }
 * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
 html, body {
-  margin: 0; height: 100%; background: var(--bg); color: var(--text);
-  font: 15px/1.35 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+  margin: 0; height: 100%; background: #000; color: var(--text);
+  font: 15px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
   overflow: hidden; position: fixed; inset: 0;
   -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
   touch-action: none; overscroll-behavior: none;
 }
+[hidden] { display: none !important; }
+
 #video {
   position: absolute; left: 0; top: 0; transform-origin: 0 0;
   background: #000; pointer-events: none;
@@ -29,86 +31,108 @@ html, body {
 #surface { position: absolute; inset: 0; touch-action: none; z-index: 1; }
 #screenOff {
   position: absolute; inset: 0; display: grid; place-items: center; padding: 24px;
-  text-align: center; font-size: 13px; color: #6b707b;
+  text-align: center; font-size: 13px; color: #8e8e93;
 }
-#screenOff[hidden] { display: none; }
-#btnScreen svg { display: block; }
 #tapStart {
-  position: fixed; inset: 0; z-index: 3; border-radius: 0; background: rgba(0, 0, 0, .55);
-  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
+  position: fixed; inset: 0; z-index: 3; border-radius: 0; background: rgba(0, 0, 0, .6);
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
   padding: 24px; white-space: normal; text-align: center;
 }
-#tapStart[hidden] { display: none; }
-#tapStart:active { background: rgba(0, 0, 0, .4); }
-#tapStart circle { fill: var(--accent); }
-#tapStart path { fill: #fff; }
-#tapStart b { font-size: 17px; margin-top: 6px; }
+#tapStart circle { fill: none; stroke: #fff; stroke-width: 1.5; }
+#tapStart path { fill: #fff; stroke: #fff; stroke-width: 2; stroke-linejoin: round; }
+#tapStart b { font-size: 17px; font-weight: 600; margin-top: 10px; }
 #tapStart span { font-size: 13px; color: var(--muted); max-width: 260px; }
 
-.bar {
-  position: fixed; z-index: 5; display: flex; gap: 2px; align-items: center;
-  background: var(--bar); border: 1px solid var(--line); border-radius: 12px;
-  padding: 3px;
+/* ---------- icons and buttons ---------- */
+.sprite { position: absolute; }
+.i {
+  display: block; width: 20px; height: 20px; fill: none; stroke: currentColor;
+  stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round;
 }
+button {
+  font: inherit; color: var(--text); background: transparent; border: 0;
+  border-radius: 10px; padding: 0 12px; min-height: 36px; white-space: nowrap;
+  touch-action: manipulation;
+}
+button:active { background: var(--fill-hi); }
+:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
+
+/* ---------- toolbar and Keys bar ---------- */
+.bar {
+  position: fixed; z-index: 5; display: flex; align-items: center;
+  background: var(--bar); border: 1px solid var(--line); border-radius: 13px; padding: 2px;
+  overflow-x: auto; scrollbar-width: none;
+}
+.bar::-webkit-scrollbar { display: none; }
+.bar button { flex: none; color: var(--muted); font-size: 13px; }
+.bar button.on { color: #fff; background: var(--fill-hi); }
+.bar button.armed { color: #000; background: #fff; }
+.bar button.sep { margin-left: 13px; position: relative; overflow: visible; }
+.bar button.sep::before { content: ''; position: absolute; left: -7px; top: 10px; bottom: 10px; width: 1px; background: var(--line); }
+
 #toolbar {
   left: 50%; transform: translateX(-50%);
   bottom: calc(6px + var(--safe-b));
   max-width: calc(100vw - 24px - var(--safe-l) - var(--safe-r));
-  overflow-x: auto; scrollbar-width: none;
 }
 #toolbar.hidden { display: none; }
-.bar[hidden] { display: none; }
+#toolbar button { display: grid; place-items: center; min-width: 40px; padding: 0; }
+.seg { display: flex; }
+#btnScreen.on { color: var(--muted); background: none; } /* showing the picture is the normal state */
+#btnScreen:not(.on) { color: #fff; }
+.slash { opacity: var(--off, 0); }
+#btnScreen:not(.on) { --off: 1; }
+
 #keys {
   left: calc(8px + var(--safe-l)); right: calc(8px + var(--safe-r));
-  bottom: calc(44px + var(--safe-b));
-  overflow-x: auto; scrollbar-width: none; flex-wrap: nowrap;
+  bottom: calc(54px + var(--safe-b));
 }
-.bar::-webkit-scrollbar { display: none; }
-
-button {
-  font: inherit; color: var(--text); background: transparent; border: 0;
-  border-radius: 9px; padding: 4px 10px; min-height: 30px; white-space: nowrap;
-  touch-action: manipulation;
-}
-button:active { background: var(--glass-hi); }
-button.on, button.armed { background: var(--accent); color: #fff; }
-button.sep { margin-left: 8px; }
-.bar button { font-size: 13px; }
-.seg { display: flex; background: rgba(0,0,0,.35); border-radius: 10px; padding: 2px; }
-.seg button { min-height: 26px; padding: 3px 9px; }
+#keys button { color: var(--text); padding: 0 11px; }
+#keys button.armed { color: #000; }
+#keys .i { width: 18px; height: 18px; }
+#keys .up { transform: rotate(90deg); }
+#keys .right { transform: rotate(180deg); }
+#keys .down { transform: rotate(-90deg); }
 
 #handle {
-  position: fixed; z-index: 6; right: calc(8px + var(--safe-r)); bottom: calc(8px + var(--safe-b));
-  background: var(--glass); border: 1px solid var(--line); color: var(--muted);
-  min-height: 26px; padding: 2px 8px; border-radius: 9px; font-size: 11px; letter-spacing: 1px;
+  position: fixed; z-index: 6; right: calc(8px + var(--safe-r)); bottom: calc(6px + var(--safe-b));
+  display: grid; place-items: center; width: 42px; height: 42px; padding: 0;
+  background: var(--bar); border: 1px solid var(--line); color: var(--muted); border-radius: 13px;
+}
+@media (orientation: landscape) { /* the open Keys bar reaches under the ••• button */
+  #keys:not([hidden]) ~ #toolbar:not(.hidden) ~ #handle { display: none; }
 }
 @media (orientation: portrait) { /* the toolbar is as wide as the phone: leave the ••• button its own place */
   #toolbar {
-    left: calc(8px + var(--safe-l)); right: calc(56px + var(--safe-r));
-    transform: none; max-width: none; justify-content: space-between;
+    left: calc(8px + var(--safe-l)); right: calc(58px + var(--safe-r));
+    transform: none; max-width: none;
   }
-  #toolbar button { padding-left: 5px; padding-right: 5px; }
-  #handle { bottom: calc(12px + var(--safe-b)); }
+  #toolbar button { flex: 1 0 auto; min-width: 29px; }
+  .seg { flex: 2 0 auto; }
+  #toolbar .sep { margin-left: 5px; }
+  #toolbar .sep::before { left: -3px; }
 }
 
+/* ---------- status and stats ---------- */
 .chip {
-  position: fixed; z-index: 11; /* over the sheets: "Not sent" shows there */ top: calc(10px + var(--safe-t)); left: 50%; transform: translateX(-50%);
-  background: var(--glass); border: 1px solid var(--line); border-radius: 999px;
-  padding: 8px 16px; font-size: 14px; max-width: calc(100vw - 32px); text-align: center;
+  position: fixed; z-index: 11; /* over the sheets: "Not sent" shows there */
+  top: calc(10px + var(--safe-t)); left: 50%; transform: translateX(-50%);
+  background: var(--bar); border: 1px solid var(--line); border-radius: 13px;
+  padding: 8px 14px; font-size: 13px; width: max-content; max-width: min(420px, calc(100vw - 32px));
+  text-align: center; text-wrap: balance;
   pointer-events: none; /* touches pass through to the screen */
 }
 .chip.dot {
   left: auto; transform: none;
   top: calc(8px + var(--safe-t)); right: calc(8px + var(--safe-r));
-  width: 10px; height: 10px; padding: 0; border: 0;
-  background: var(--warn); box-shadow: 0 0 0 2px rgba(0,0,0,.45);
+  width: 8px; height: 8px; padding: 0; border: 0; border-radius: 50%;
+  background: var(--warn); box-shadow: 0 0 0 2px rgba(0, 0, 0, .45);
 }
-
 #stats {
   position: fixed; z-index: 4; left: calc(8px + var(--safe-l)); top: calc(4px + var(--safe-t)); /* right under the iPhone's clock */
   max-width: calc(100vw - 16px - var(--safe-l) - var(--safe-r)); overflow: hidden;
-  margin: 0; padding: 6px 8px; border-radius: 8px; background: rgba(0,0,0,.65);
-  font: 10.5px/1.45 ui-monospace, Menlo, Consolas, monospace; color: #cfd3da;
+  margin: 0; padding: 8px 10px; border-radius: 10px; background: rgba(0, 0, 0, .7);
+  font: 10.5px/1.5 ui-monospace, Menlo, Consolas, monospace; color: #d1d1d6;
   pointer-events: none; /* touches pass through to the screen */
 }
 
@@ -117,29 +141,57 @@ button.sep { margin-left: 8px; }
   font-size: 16px; /* stops iOS zooming on focus */ border: 0; padding: 0; resize: none;
 }
 
-.sheet { position: fixed; inset: 0; z-index: 10; background: rgba(0,0,0,.45); display: grid; place-items: center; padding: 16px; }
-.sheet[hidden] { display: none; }
+/* ---------- sheets ---------- */
+.sheet { position: fixed; inset: 0; z-index: 10; background: rgba(0, 0, 0, .6); display: grid; place-items: center; padding: 16px; }
+.card {
+  width: min(400px, 100%); max-height: 100%; overflow: auto; outline: 0; scrollbar-width: none;
+  background: var(--card); border: 1px solid var(--line); border-radius: 20px; padding: 20px;
+}
+.card h2 { margin: 0 0 8px; font-size: 17px; font-weight: 600; }
+.card label { display: flex; align-items: center; justify-content: space-between; gap: 20px; min-height: 44px; white-space: nowrap; }
+.card p { margin: 8px 0 0; color: var(--muted); font-size: 13px; }
+.card b { color: var(--text); font-weight: 600; }
+input[type=range] {
+  -webkit-appearance: none; appearance: none; flex: none; width: 50%; max-width: 200px; height: 32px; margin: 0; background: none;
+}
+input[type=range]::-webkit-slider-runnable-track { height: 2px; border-radius: 1px; background: rgba(255, 255, 255, .25); }
+input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 20px; height: 20px; margin-top: -9px; border-radius: 50%; background: #fff; }
+input[type=range]::-moz-range-track { height: 2px; border-radius: 1px; background: rgba(255, 255, 255, .25); }
+input[type=range]::-moz-range-thumb { width: 20px; height: 20px; border: 0; border-radius: 50%; background: #fff; }
+input[type=checkbox] {
+  -webkit-appearance: none; appearance: none; flex: none; position: relative; width: 42px; height: 26px; margin: 0;
+  border-radius: 13px; background: var(--fill-hi);
+}
+input[type=checkbox]::before {
+  content: ''; position: absolute; left: 3px; top: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff;
+}
+input[type=checkbox]:checked { background: #fff; }
+input[type=checkbox]:checked::before { left: 19px; background: #000; }
+
+.help summary { display: flex; align-items: center; justify-content: space-between; min-height: 44px; list-style: none; }
+.help summary::-webkit-details-marker { display: none; }
+.help summary::after { content: ''; width: 7px; height: 7px; margin-right: 5px; border: solid var(--muted); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+.help[open] summary::after { transform: rotate(-135deg); }
+.help dl { margin: 0; font-size: 13px; }
+.help dt { display: flex; align-items: center; gap: 10px; margin-top: 10px; font-weight: 600; }
+.help dd { margin: 2px 0 0 30px; color: var(--muted); }
+
+.row { /* stays in view when the card scrolls */
+  display: flex; gap: 8px; position: sticky; bottom: -20px;
+  margin: 4px -20px -20px; padding: 12px 20px 20px; background: var(--card);
+}
+.row button { flex: 1; min-height: 44px; border-radius: 12px; background: var(--fill); }
+.row button:active { background: var(--fill-hi); }
+.row button.primary { background: #fff; color: #000; font-weight: 600; }
+.row button.primary:active { background: #d1d1d6; }
 #pasteBox {
-  display: block; width: 100%; margin: 4px 0 8px; padding: 10px; border-radius: 10px;
-  border: 1px solid var(--line); background: #0d0e12; color: var(--text);
+  display: block; width: 100%; margin: 4px 0 8px; padding: 12px; border-radius: 12px; outline: 0;
+  border: 1px solid var(--line); background: #000; color: var(--text);
   font-family: inherit; font-size: 16px; /* 16px stops iOS zooming on focus */ resize: none;
   -webkit-user-select: text; user-select: text; touch-action: manipulation;
 }
-#clipbuf { /* off-screen text used to write the iPhone clipboard */
+#pasteBox:focus { border-color: rgba(255, 255, 255, .4); }
+#clipbuf { /* off-screen text used to write the phone's clipboard */
   position: fixed; left: -9999px; top: 0; white-space: pre-wrap;
   -webkit-user-select: text; user-select: text;
 }
-.card {
-  width: min(440px, 100%); max-height: 100%; overflow: auto;
-  background: #17191e; border: 1px solid var(--line); border-radius: 18px; padding: 18px;
-}
-.card h2 { margin: 0 0 12px; font-size: 18px; }
-.card label { display: block; margin: 12px 0; color: var(--muted); }
-.card label.row { display: flex; gap: 10px; align-items: center; color: var(--text); }
-.card input[type=range] { display: block; width: 100%; margin-top: 6px; accent-color: var(--accent); }
-.card input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--accent); }
-.help { color: var(--muted); font-size: 13px; line-height: 1.5; margin: 12px 0; }
-.help b { color: var(--text); font-weight: 600; }
-.row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
-.row button { background: var(--glass-hi); }
-.row button.primary { background: var(--accent); }

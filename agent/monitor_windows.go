@@ -63,16 +63,32 @@ func capturedMonitor() rect {
 	return primary
 }
 
+type monitorInfo struct { // MONITORINFO
+	size          uint32
+	monitor, work rect
+	flags         uint32
+}
+
+type outputDesc struct { // DXGI_OUTPUT_DESC
+	name     [32]uint16
+	desktop  rect
+	attached int32
+	rotation uint32
+	monitor  windows.Handle
+}
+
+// Building fails here if a layout ever differs from what Windows expects.
+var (
+	_ [40]byte = [unsafe.Sizeof(monitorInfo{})]byte{}
+	_ [96]byte = [unsafe.Sizeof(outputDesc{})]byte{}
+	_ [88]byte = [unsafe.Offsetof(outputDesc{}.monitor)]byte{}
+)
+
 func monitorRect(h windows.Handle) (rect, bool) {
 	if h == 0 {
 		return rect{}, false
 	}
-	var mi struct { // MONITORINFO
-		size          uint32
-		monitor, work rect
-		flags         uint32
-	}
-	mi.size = uint32(unsafe.Sizeof(mi))
+	mi := monitorInfo{size: uint32(unsafe.Sizeof(monitorInfo{}))}
 	r, _, _ := procGetMonitorInfoW.Call(uintptr(h), uintptr(unsafe.Pointer(&mi)))
 	return mi.monitor, r != 0 && mi.monitor.ok()
 }
@@ -114,13 +130,7 @@ func findMonitor(output uintptr) windows.Handle {
 		return 0
 	}
 	defer comCall(out, comRelease)
-	var desc struct { // DXGI_OUTPUT_DESC
-		name     [32]uint16
-		desktop  rect
-		attached int32
-		rotation uint32
-		monitor  windows.Handle
-	}
+	var desc outputDesc
 	if !comCall(out, dxgiGetDesc, uintptr(unsafe.Pointer(&desc))) {
 		return 0
 	}

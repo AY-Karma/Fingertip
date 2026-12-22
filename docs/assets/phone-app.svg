@@ -31,31 +31,35 @@
 <rect x="287.82" y="135.82" width="824.36" height="360.36" rx="61.38" fill="#000"/>
 <rect x="313.0452" y="254.7388" width="27.027" height="122.52240000000002" rx="13.5135" fill="#1c1d20"/>
 <use href="#desk" xlink:href="#desk" x="398.4" y="137.8" width="603.1" height="339.3"/>
-<rect x="506.1" y="437.0" width="387.7" height="34.0" rx="12.0" fill="rgba(28,30,36,0.88)" stroke="rgba(255,255,255,0.08)"/>
-<rect x="512.1" y="442.0" width="85.0" height="24.0" rx="9.0" fill="#5b9cff"/>
-<text x="554.6" y="459.3" font-size="14.5" fill="#f2f3f5" text-anchor="middle">Trackpad</text>
-<text x="627.4" y="459.3" font-size="14.5" fill="#f2f3f5" text-anchor="middle">Touch</text>
-<text x="712.2" y="459.3" font-size="14.5" fill="#f2f3f5" text-anchor="middle">Keyboard</text>
-<rect x="754.7" y="442.0" width="52.5" height="24.0" rx="9.0" fill="#22252b"/>
-<text x="781.0" y="459.3" font-size="14.5" fill="#f2f3f5" text-anchor="middle">Keys</text>
-<text x="833.5" y="459.3" font-size="14.5" fill="#f2f3f5" text-anchor="middle">Zoom</text>
-<text x="873.8" y="459.3" font-size="14.5" fill="#f2f3f5" text-anchor="middle">⚙</text>
-<rect x="1032.8" y="407.3" width="48.0" height="24.0" rx="8.0" fill="rgba(28,30,36,0.88)" stroke="rgba(255,255,255,0.08)"/>
-<text x="1056.9" y="423.7" font-size="13.1" fill="#a3a8b3" text-anchor="middle" letter-spacing="1">•••</text>
+<rect x="568" y="437" width="264" height="34" rx="10.5" fill="#121214" stroke="rgba(255,255,255,0.12)"/>
+<rect x="570.0" y="439.5" width="32.4" height="29" rx="8" fill="#38383b"/>
+<g transform="translate(578.2 446.0) scale(0.8)" color="#ffffff" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/><path d="M2.5 12h15M10 12v4.5"/></g>
+<g transform="translate(610.6 446.0) scale(0.8)" color="#a1a1a8" fill="none" stroke="#a1a1a8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7"/><circle cx="10" cy="10" r="2.25" fill="currentColor" stroke="none"/></g>
+<path d="M639.6 447v14" stroke="rgba(255,255,255,0.14)"/>
+<g transform="translate(653.5 446.0) scale(0.8)" color="#a1a1a8" fill="none" stroke="#a1a1a8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.75" y="4.5" width="16.5" height="11" rx="2.5"/><path d="M5.25 8h.01M8.4 8h.01M11.6 8h.01M14.75 8h.01M7 12h6"/></g>
+<rect x="677.7" y="439.5" width="32.4" height="29" rx="8" fill="#38383b"/>
+<g transform="translate(685.9 446.0) scale(0.8)" color="#ffffff" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="14" height="14" rx="3"/><path d="M7.25 11.25 10 8.5l2.75 2.75"/></g>
+<path d="M714.9 447v14" stroke="rgba(255,255,255,0.14)"/>
+<g transform="translate(728.8 446.0) scale(0.8)" color="#a1a1a8" fill="none" stroke="#a1a1a8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3.5" width="16" height="10.5" rx="2"/><path d="M7 17h6"/></g>
+<g transform="translate(761.2 446.0) scale(0.8)" color="#a1a1a8" fill="none" stroke="#a1a1a8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="9" r="5.75"/><path d="m13.25 13.25 4 4M9 6.75v4.5M6.75 9h4.5"/></g>
+<path d="M790.2 447v14" stroke="rgba(255,255,255,0.14)"/>
+<g transform="translate(804.1 446.0) scale(0.8)" color="#a1a1a8" fill="none" stroke="#a1a1a8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.5h7M14.5 6.5h3M2.5 13.5h3M10.5 13.5h7"/><circle cx="12" cy="6.5" r="2.25"/><circle cx="8" cy="13.5" r="2.25"/></g>
+<rect x="1039.9" y="402.3" width="34" height="34" rx="10.5" fill="#121214" stroke="rgba(255,255,255,0.12)"/>
+<g transform="translate(1048.9 411.3) scale(0.8)" color="#a1a1a8" fill="none" stroke="#a1a1a8" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10h.01M10 10h.01M15 10h.01" stroke-width="2.25"/></g>
 <clipPath id="kclip"><rect x="422.8" y="393.0" width="570.8" height="34.0" rx="12.0"/></clipPath>
-<rect x="422.8" y="393.0" width="570.8" height="34.0" rx="12.0" fill="rgba(28,30,36,0.88)" stroke="rgba(255,255,255,0.08)"/>
+<rect x="422.8" y="393.0" width="570.8" height="34.0" rx="12.0" fill="#121214" stroke="rgba(255,255,255,0.12)"/>
 <g clip-path="url(#kclip)">
 <text x="452.0" y="415.2" font-size="14.5" fill="#f2f3f5" text-anchor="middle">Esc</text>
 <text x="494.3" y="415.2" font-size="14.5" fill="#f2f3f5" text-anchor="middle">Tab</text>
-<rect x="515.5" y="398.0" width="50.5" height="24.0" rx="9.0" fill="#22252b"/>
-<text x="540.8" y="415.2" font-size="14.5" fill="#f2f3f5" text-anchor="middle">Ctrl</text>
+<rect x="515.5" y="397" width="50.5" height="26" rx="8" fill="#ffffff"/>
+<text x="540.8" y="415.2" font-size="14.5" fill="#000000" text-anchor="middle">Ctrl</text>
 <text x="587.2" y="415.2" font-size="14.5" fill="#f2f3f5" text-anchor="middle">Alt</text>
 <text x="637.7" y="415.2" font-size="14.5" fill="#f2f3f5" text-anchor="middle">Shift</text>
 <text x="688.2" y="415.2" font-size="14.5" fill="#f2f3f5" text-anchor="middle">Win</text>
-<text x="725.6" y="415.2" font-size="14.5" fill="#f2f3f5" text-anchor="middle">←</text>
-<text x="758.2" y="415.2" font-size="14.5" fill="#f2f3f5" text-anchor="middle">↑</text>
-<text x="790.7" y="415.2" font-size="14.5" fill="#f2f3f5" text-anchor="middle">↓</text>
-<text x="823.2" y="415.2" font-size="14.5" fill="#f2f3f5" text-anchor="middle">→</text>
+<g transform="translate(718.6 403.0) scale(0.7)" color="#f2f3f5" fill="none" stroke="#f2f3f5" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16 10H4.5M9 5.25 4.25 10 9 14.75"/></g>
+<g transform="translate(751.2 403.0) scale(0.7) rotate(90 10 10)" color="#f2f3f5" fill="none" stroke="#f2f3f5" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16 10H4.5M9 5.25 4.25 10 9 14.75"/></g>
+<g transform="translate(783.7 403.0) scale(0.7) rotate(270 10 10)" color="#f2f3f5" fill="none" stroke="#f2f3f5" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16 10H4.5M9 5.25 4.25 10 9 14.75"/></g>
+<g transform="translate(816.2 403.0) scale(0.7) rotate(180 10 10)" color="#f2f3f5" fill="none" stroke="#f2f3f5" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M16 10H4.5M9 5.25 4.25 10 9 14.75"/></g>
 <text x="876.7" y="415.2" font-size="14.5" fill="#f2f3f5" text-anchor="middle">Copy</text>
 <text x="931.3" y="415.2" font-size="14.5" fill="#f2f3f5" text-anchor="middle">Paste</text>
 <text x="1034.6" y="415.2" font-size="14.5" fill="#f2f3f5" text-anchor="middle">Paste from phone</text>
@@ -68,7 +72,7 @@
 <circle cx="790.0" cy="586.0" r="13" fill="#22252b" stroke="rgba(255,255,255,0.08)"/>
 <text x="790.0" y="591.0" font-size="14" font-weight="500" fill="#f2f3f5" text-anchor="middle">1</text>
 <text x="812.0" y="584.0" font-size="17" font-weight="500" fill="#f2f3f5" text-anchor="start">Toolbar</text>
-<text x="812.0" y="605.0" font-size="14.5" fill="#a3a8b3" text-anchor="start">Mode, keyboard, Keys, Zoom, settings. Hides after 4 s</text>
+<text x="812.0" y="605.0" font-size="14.5" fill="#a3a8b3" text-anchor="start">Trackpad, touch, keyboard, keys, screen, zoom, settings. Hides after 4 s</text>
 <path d="M436.8 427.0L120.0 586.0" stroke="#6b7079" stroke-width="1.5" fill="none"/>
 <circle cx="436.8" cy="427.0" r="3.5" fill="#f2f3f5"/>
 <circle cx="120.0" cy="586.0" r="13" fill="#22252b" stroke="rgba(255,255,255,0.08)"/>
@@ -81,8 +85,8 @@
 <text x="1180.0" y="75.0" font-size="14" font-weight="500" fill="#f2f3f5" text-anchor="middle">3</text>
 <text x="1202.0" y="68.0" font-size="17" font-weight="500" fill="#f2f3f5" text-anchor="start">Yellow dot</text>
 <text x="1202.0" y="89.0" font-size="14.5" fill="#a3a8b3" text-anchor="start">Weak Wi-Fi, or quality lowered</text>
-<path d="M1080.9 419.3L1180.0 440.0" stroke="#6b7079" stroke-width="1.5" fill="none"/>
-<circle cx="1080.9" cy="419.3" r="3.5" fill="#f2f3f5"/>
+<path d="M1073.9 419.3L1180.0 440.0" stroke="#6b7079" stroke-width="1.5" fill="none"/>
+<circle cx="1073.9" cy="419.3" r="3.5" fill="#f2f3f5"/>
 <circle cx="1180.0" cy="440.0" r="13" fill="#22252b" stroke="rgba(255,255,255,0.08)"/>
 <text x="1180.0" y="445.0" font-size="14" font-weight="500" fill="#f2f3f5" text-anchor="middle">4</text>
 <text x="1202.0" y="438.0" font-size="17" font-weight="500" fill="#f2f3f5" text-anchor="start">•••</text>

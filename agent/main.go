@@ -106,9 +106,13 @@ func main() {
 		http.Redirect(w, r, "/apple-touch-icon.png", http.StatusMovedPermanently)
 	})
 	mux.HandleFunc("/bye", byeHandler(token))
+	// A wrong key is only noted. The key is 96 random bits, so guessing it is
+	// hopeless at any speed, and a delay or a lockout could hit the real phone.
+	var wrongKey rareLog
 	mux.HandleFunc("/offer", func(w http.ResponseWriter, r *http.Request) {
 		k := r.Header.Get("X-Pair-Key")
 		if subtle.ConstantTimeCompare([]byte(k), []byte(token)) != 1 {
+			wrongKey.note("a device without the right pairing key tried to connect", r.RemoteAddr)
 			http.Error(w, "not paired: scan the QR code shown on the PC", http.StatusUnauthorized)
 			return
 		}
@@ -117,7 +121,7 @@ func main() {
 
 	// ReadTimeout ends a request whose body never arrives. It stops counting once the
 	// body is in, so it doesn't limit how long an offer takes to answer.
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: time.Minute}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 32 << 10}
 	go func() { log.Fatal(srv.Serve(&localListener{Listener: ln})) }()
 
 	fmt.Println()
@@ -148,7 +152,7 @@ func main() {
 	<-sig
 	log.Printf("shutting down")
 	closeCurrent("shutdown")
-	starting.Wait()
+	starting.Lock()
 }
 
 // checkFlags finds settings that could never work.
@@ -217,13 +221,52 @@ func (c *consoleLog) Write(b []byte) (int, error) {
 func logToFile() {
 	dir := filepath.Join(os.Getenv("APPDATA"), "Fingertip")
 	os.MkdirAll(dir, 0o700)
-	path := filepath.Join(dir, "agent.log")
-	if st, err := os.Stat(path); err == nil && st.Size() > 1<<20 {
+	if l, err := openFileLog(filepath.Join(dir, "agent.log")); err == nil {
+		log.SetOutput(l)
+	}
+}
+
+const maxLog = 1 << 20
+
+// fileLog starts a new file at 1 MB and keeps the one before it, so the log
+// stays small also when Fingertip runs for months.
+type fileLog struct {
+	path string
+	f    *os.File
+	size int64
+}
+
+func openFileLog(path string) (*fileLog, error) {
+	l := &fileLog{path: path}
+	if st, err := os.Stat(path); err == nil && st.Size() > maxLog {
 		os.Rename(path, path+".old")
 	}
-	if f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
-		log.SetOutput(f)
+	return l, l.open()
+}
+
+func (l *fileLog) open() (err error) {
+	l.f, err = os.OpenFile(l.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	l.size = 0
+	if err == nil {
+		if st, err := l.f.Stat(); err == nil {
+			l.size = st.Size()
+		}
 	}
+	return err
+}
+
+// Write is only called by package log, one line at a time.
+func (l *fileLog) Write(b []byte) (int, error) {
+	if l.size > maxLog {
+		l.f.Close() // Windows doesn't rename open files
+		if os.Rename(l.path, l.path+".old") != nil {
+			os.Truncate(l.path, 0) // something else has it open
+		}
+		l.open()
+	}
+	n, err := l.f.Write(b)
+	l.size += int64(n)
+	return n, err
 }
 
 // loadToken returns the pairing key kept in %APPDATA%\Fingertip\config.json,

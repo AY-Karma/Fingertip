@@ -14,10 +14,6 @@ type rect struct{ left, top, right, bottom int32 }
 
 func (r rect) ok() bool { return r.right-r.left >= 2 && r.bottom-r.top >= 2 }
 
-func (r rect) has(px, py int32) bool {
-	return px >= r.left && px < r.right && py >= r.top && py < r.bottom
-}
-
 // pixel turns (x, y) in 0..1 over the monitor into a pixel on the virtual desktop.
 func (r rect) pixel(x, y float64) (px, py int32) {
 	return r.left + int32(clampF(x)*float64(r.right-r.left-1)+0.5),

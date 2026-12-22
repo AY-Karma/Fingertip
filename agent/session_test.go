@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -73,6 +74,7 @@ func captureSession(t *testing.T, ff string) *session {
 	cfg := encCfg{20000, 60}
 	track, _ := webrtc.NewTrackLocalStaticSample(webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264}, "video", "fingertip")
 	s := &session{pc: pc, track: track, ff: ff, enc: "x264", in: &inputState{}, ladder: []encCfg{cfg}, wantCfg: cfg}
+	misses.Store(0)
 	t.Cleanup(func() { s.close("test over") })
 	return s
 }
@@ -87,6 +89,48 @@ func TestCaptureFailureEndsSession(t *testing.T) {
 			s.switchEncoder(s.wantCfg, "test")
 			waitFor(t, "session to end", s.ended.Load)
 		})
+	}
+}
+
+// A locked PC fails every capture. A phone that reconnects without a pause must
+// not keep it busy, and the encoder must still be the same afterwards.
+func TestLockedScreenIsQuiet(t *testing.T) {
+	kind := "nvenc"
+	old := chosenEncoder.Swap(&kind)
+	defer chosenEncoder.Store(old)
+	t.Setenv("FAKE_FFMPEG", "only libx264") // what the graphics driver's reset looks like
+	var starts atomic.Int32
+	noCapture := func(string, []string, bool, io.Writer) (*exec.Cmd, io.Writer, io.ReadCloser, error) {
+		starts.Add(1)
+		return nil, nil, nil, errors.New("no capture")
+	}
+	var s *session
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); {
+		n := misses.Load()
+		s = captureSession(t, os.Args[0])
+		misses.Store(n) // captureSession forgets them
+		s.start = noCapture
+		s.switchEncoder(s.wantCfg, "test")
+		for range 20 {
+			if time.Sleep(5 * time.Millisecond); s.ended.Load() {
+				break
+			}
+		}
+		s.close("reconnecting")
+	}
+	if n := starts.Load(); n > freeMisses {
+		t.Errorf("%d FFmpegs in 2 s", n)
+	}
+	if k := *chosenEncoder.Load(); k != "nvenc" {
+		t.Errorf("changed to %s", k)
+	}
+	e := &encoder{}
+	s = captureSession(t, "")
+	misses.Store(freeMisses)
+	s.next = e
+	s.onFrame(e, []byte{0, 0, 0, 1, 0x67})
+	if misses.Load() != 0 {
+		t.Error("still slow once there's a picture")
 	}
 }
 
@@ -120,34 +164,43 @@ func TestPendingFrames(t *testing.T) {
 	}
 }
 
-// slowStart makes starting FFmpeg take as long as Windows with a virus scanner
-// can, and returns the FFmpegs that were started.
-func slowStart(t *testing.T, d time.Duration) (started func() []*exec.Cmd) {
-	real := startFFmpeg
-	var mu sync.Mutex
-	var cmds []*exec.Cmd
-	startFFmpeg = func(ff string, args []string, commands bool, stderr io.Writer) (*exec.Cmd, io.Writer, io.ReadCloser, error) {
-		time.Sleep(d)
-		cmd, in, out, err := real(ff, args, commands, stderr)
-		mu.Lock()
-		cmds = append(cmds, cmd)
-		mu.Unlock()
-		return cmd, in, out, err
-	}
-	t.Cleanup(func() { starting.Wait(); startFFmpeg = real })
-	return func() []*exec.Cmd {
-		starting.Wait()
-		mu.Lock()
-		defer mu.Unlock()
-		return cmds
-	}
+// slowStarter makes starting FFmpeg take as long as Windows with a virus scanner
+// can, and remembers what was started.
+type slowStarter struct {
+	delay time.Duration
+	mu    sync.Mutex
+	cmds  []*exec.Cmd
+}
+
+func (l *slowStarter) start(ff string, args []string, commands bool, stderr io.Writer) (*exec.Cmd, io.Writer, io.ReadCloser, error) {
+	time.Sleep(l.delay)
+	cmd, in, out, err := startFFmpeg(ff, args, commands, stderr)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.cmds = append(l.cmds, cmd)
+	return cmd, in, out, err
+}
+
+// waitGone waits until n FFmpegs have started and all of them have stopped.
+func (l *slowStarter) waitGone(t *testing.T, n int) {
+	t.Helper()
+	waitFor(t, "FFmpegs to start and stop", func() bool {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		for _, c := range l.cmds {
+			if !errors.Is(c.Process.Signal(os.Kill), os.ErrProcessDone) {
+				return false
+			}
+		}
+		return len(l.cmds) == n
+	})
 }
 
 // Starting the next FFmpeg must not hold up the frames of the running one.
 func TestSwitchDoesNotStall(t *testing.T) {
 	t.Setenv("FAKE_FFMPEG", "silent")
-	slowStart(t, 200*time.Millisecond)
 	s := captureSession(t, os.Args[0])
+	s.start = (&slowStarter{delay: 200 * time.Millisecond}).start
 	e := &encoder{}
 	s.live, s.connected, s.shown = e, true, true
 	go s.switchEncoder(encCfg{10000, 60}, "test")
@@ -166,37 +219,26 @@ func TestSwitchDoesNotStall(t *testing.T) {
 // Whatever happens while FFmpeg is starting, none may be left running unused.
 func TestStopWhileStarting(t *testing.T) {
 	t.Setenv("FAKE_FFMPEG", "silent")
-	started := slowStart(t, 100*time.Millisecond)
-	gone := func(n int) {
-		t.Helper()
-		all := started()
-		if len(all) != n {
-			t.Fatalf("%d started, want %d", len(all), n)
-		}
-		for _, c := range all {
-			waitFor(t, "FFmpeg to stop", func() bool { return errors.Is(c.Process.Signal(os.Kill), os.ErrProcessDone) })
-		}
-	}
+	slow := &slowStarter{delay: 100 * time.Millisecond}
 	s := captureSession(t, os.Args[0])
+	s.start = slow.start
 	s.switchEncoder(s.wantCfg, "test")
 	s.close("left at once")
-	gone(1)
+	slow.waitGone(t, 1)
 
 	s = captureSession(t, os.Args[0])
+	s.start = slow.start
 	s.switchEncoder(s.wantCfg, "test")
 	s.switchEncoder(encCfg{5000, 60}, "changed at once") // waits for the first one's picture
 	s.setScreen(false)
 	s.setScreen(true)
-	started()
-	s.mu.Lock()
-	e := s.next
-	ok := e != nil && e.cmd != nil && e.cfg.kbps == 5000 && s.live == nil && len(s.failures) == 0
-	s.mu.Unlock()
-	if !ok {
-		t.Error("the picture didn't come back on")
-	}
+	waitFor(t, "the picture to come back on", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.next != nil && s.next.cmd != nil && s.next.cfg.kbps == 5000 && s.live == nil && len(s.failures) == 0
+	})
 	s.close("done")
-	gone(3)
+	slow.waitGone(t, 3)
 }
 
 // A dead media socket must be replaced, or no phone could connect again.
@@ -324,24 +366,13 @@ func TestPickEncoder(t *testing.T) {
 	defer chosenEncoder.Store(chosenEncoder.Load())
 	defer func(e string) { *flagEncoder = e }(*flagEncoder)
 	ff := os.Args[0]
-	set := func(kind string) { chosenEncoder.Store(&kind) }
-
+	t.Setenv("FAKE_FFMPEG", "late "+t.TempDir()) // unlocked just as the CPU's turn came
+	if k := pickEncoder(ff); k != "nvenc" {
+		t.Errorf("picked %s on a PC with NVENC", k)
+	}
 	t.Setenv("FAKE_FFMPEG", "only h264_amf")
-	set("nvenc") // the NVIDIA card was switched off
-	repickEncoder(ff)
-	if k := *chosenEncoder.Load(); k != "amf" {
-		t.Errorf("still on %s", k)
-	}
-	t.Setenv("FAKE_FFMPEG", "only nothing") // locked screen: no reason to change
-	repickEncoder(ff)
-	if k := *chosenEncoder.Load(); k != "amf" {
-		t.Errorf("changed to %s", k)
-	}
-	for _, prev := range []string{"", "nvenc"} { // unlocked just as the CPU's turn came
-		t.Setenv("FAKE_FFMPEG", "late "+t.TempDir())
-		if k := pickEncoder(ff, prev); k != "nvenc" {
-			t.Errorf("picked %s on a PC with NVENC", k)
-		}
+	if k := pickEncoder(ff); k != "amf" {
+		t.Errorf("picked %s on a PC with AMF", k)
 	}
 	*flagEncoder = "nvenc" // forced, and failing for now
 	t.Setenv("FAKE_FFMPEG", "only nothing")

@@ -49,12 +49,10 @@ function Stop-Fingertip {
   }
 }
 
-function Enable-Autostart($extra) {
+function Enable-Autostart($ffmpeg, $extra) {
   # conhost --headless runs a console program without any window.
   $quoted = @($extra | Where-Object { $_ } | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } })
-  # No -ffmpeg: Fingertip finds it in the same places at every start. A path kept
-  # here would stop working when an FFmpeg update moves it to a new folder.
-  $argLine = "--headless `"$exe`" -background $($quoted -join ' ')".Trim()
+  $argLine = "--headless `"$exe`" -background -ffmpeg `"$ffmpeg`" $($quoted -join ' ')".Trim()
   $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument $argLine
   # Checks every minute while you're signed in, so it starts within a minute of
   # sign-in and comes back if it ever stops. A check does nothing if it's running.
@@ -130,7 +128,7 @@ if ($go) {
 }
 
 if ($autostart -eq 'on') {
-  Enable-Autostart $rest
+  Enable-Autostart $ff $rest
   Write-Host 'Autostart is on. Fingertip runs hidden now and after every sign-in.'
   Write-Host 'Tap the Fingertip icon on your phone to connect. To stop: fingertip autostart off'
   return

@@ -40,9 +40,6 @@ func TestMonitorRect(t *testing.T) {
 	if x, _ := r.norm(500, 700); x <= 1 {
 		t.Errorf("a cursor to the right of the monitor is at %v, want over 1", x)
 	}
-	if r.has(0, 700) || !r.has(-1, 700) || r.has(-1, 1280) {
-		t.Error("has() is wrong at the edges")
-	}
 }
 
 func TestAddClamped(t *testing.T) {

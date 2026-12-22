@@ -1,8 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100" role="img" aria-label="Fingertip"><title>Fingertip</title><defs><clipPath id="t"><rect width="100" height="100" rx="0"/></clipPath></defs><rect width="100" height="100" rx="0" fill="#15171b"/>
-<g clip-path="url(#t)">
-<rect x="13" y="16" width="74" height="56" rx="8" fill="none" stroke="#e6e8eb" stroke-width="6"/>
-<path d="M38.7 41.5A13 13 0 0 1 61.3 41.5" fill="none" stroke="#5b9cff" stroke-width="4.5" stroke-linecap="round"/>
-<path d="M31.8 37.5A21 21 0 0 1 68.2 37.5" fill="none" stroke="#5b9cff" stroke-opacity="0.5" stroke-width="3.5" stroke-linecap="round"/>
-<path d="M39 104V57C39 42.5 61 42.5 61 57V104Z" fill="#e6e8eb" stroke="#15171b" stroke-width="5"/>
-<path d="M44 55.5C44 48.5 56 48.5 56 55.5V61C56 63.5 44 63.5 44 61Z" fill="#c4c8cf"/>
-</g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100" role="img" aria-label="Fingertip"><title>Fingertip</title>
+<rect width="100" height="100" fill="#0a0a0b"/>
+<path d="M37 100V60a13 13 0 0 1 26 0v40z" fill="#fff"/>
+<path d="M24.5 53.5a26.5 26.5 0 0 1 51 0" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round"/>
+</svg>

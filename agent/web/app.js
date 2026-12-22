@@ -5,6 +5,9 @@
 const $ = (id) => document.getElementById(id);
 const video = $('video'), surface = $('surface'), statusEl = $('status'), statsEl = $('stats');
 
+// mark shows a button as on or off, to screen readers too.
+function mark(b, on, cls = 'on') { b.classList.toggle(cls, on); b.setAttribute('aria-pressed', on); }
+
 // ---------- settings (per phone) ----------
 const store = {
   get(k, d) { try { const v = localStorage.getItem('ft.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
@@ -74,13 +77,16 @@ async function connect() {
   stopRetry(); takenOver = false;
   teardown();
   if (!pairKey) { setStatus('Not paired. Scan the QR code shown on your PC.'); return; }
-  setStatus(retry ? 'Reconnecting…' : 'Connecting…');
+  if (!window.RTCPeerConnection) { setStatus("This browser can't connect: WebRTC is off or missing. Lockdown Mode on an iPhone turns it off; otherwise try Safari or Chrome."); return; }
+  if (!retry) setStatus('Connecting…'); // when trying again, the reason stays up
   const myPc = pc = new RTCPeerConnection({ iceServers: [] });
   const tr = myPc.addTransceiver('video', { direction: 'recvonly' });
+  let noH264 = false;
   try {
     const caps = RTCRtpReceiver.getCapabilities('video').codecs.filter((c) => /h264/i.test(c.mimeType));
     caps.sort((a, b) => (/42e01f/.test(b.sdpFmtpLine) - /42e01f/.test(a.sdpFmtpLine)) ||
       (/packetization-mode=1/.test(b.sdpFmtpLine) - /packetization-mode=1/.test(a.sdpFmtpLine)));
+    noH264 = !caps.length;
     if (caps.length && tr.setCodecPreferences) tr.setCodecPreferences(caps);
   } catch {}
   dc = myPc.createDataChannel('ctl', { ordered: true });
@@ -91,7 +97,7 @@ async function connect() {
     ping(); pingTimer = setInterval(ping, 500);
     clearInterval(statsTimer); statsTimer = setInterval(report, 1000);
   };
-  dc.onclose = () => { if (myPc === pc) scheduleRetry(); }; // the PC ended it: don't wait for ICE to notice
+  dc.onclose = () => { if (myPc === pc) scheduleRetry(5000); }; // the PC ended it: don't wait for ICE to notice
   dc.onmessage = (e) => {
     if (myPc !== pc) return; // e.g. "taken" for a connection this phone replaced itself
     let m;
@@ -116,8 +122,8 @@ async function connect() {
   myPc.onconnectionstatechange = () => {
     if (myPc !== pc) return;
     const st = myPc.connectionState;
-    if (st === 'connected') { stopRetry(); retry = 0; S.since = S.since || now(); setStatus(''); keepAwake(); }
-    if (st === 'failed' || st === 'disconnected' || st === 'closed') scheduleRetry();
+    if (st === 'connected') { stopRetry(); S.since = S.since || now(); setStatus(''); keepAwake(); }
+    if (st === 'failed' || st === 'disconnected' || st === 'closed') scheduleRetry(5000);
   };
   let limit = 0;
   try {
@@ -144,7 +150,7 @@ async function connect() {
     const problem = r.ok ? '' : (await r.text()).trim();
     if (myPc !== pc) return;
     if (r.status === 401) { setStatus('This phone is not paired. Scan the QR code shown on your PC.'); return; }
-    if (problem) { setStatus('Your PC says: ' + problem); scheduleRetry(5000); return; }
+    if (problem) { setStatus(noH264 ? "This browser can't play the PC's picture (H.264 video). Try another browser." : 'Your PC says: ' + problem); scheduleRetry(5000); return; }
     sessionId = r.headers.get('X-Session') || '';
     // The PC was restarted with a newer phone app: load it.
     const build = r.headers.get('X-Build');
@@ -152,7 +158,10 @@ async function connect() {
     appBuild = appBuild || build;
     await myPc.setRemoteDescription(await r.json());
     // The PC answered, but nothing gets through: the browser itself takes half a minute to say so.
-    if (myPc === pc) joinTimer = setTimeout(() => { if (myPc.connectionState !== 'connected') scheduleRetry(); }, OFFER_MS);
+    if (myPc === pc) joinTimer = setTimeout(() => {
+      if (myPc.connectionState === 'connected') return;
+      setStatus("Your PC answers, but the connection is blocked. Allow Fingertip in the PC's firewall."); scheduleRetry();
+    }, OFFER_MS);
   } catch (err) {
     if (myPc === pc) { setStatus("Can't reach your PC. Is Fingertip running, and are you on the same Wi-Fi?"); scheduleRetry(); }
   } finally { clearTimeout(limit); }
@@ -239,16 +248,18 @@ let prevStats = null, shownStats = '';
 const speeds = []; // Mbit/s for each of the last 30 seconds, for the stats graph
 function showStatsBox(on) { if (statsEl.hidden === on) statsEl.hidden = !on; }
 async function report() {
-  if (!pc || pc.connectionState !== 'connected') { warnText = ''; renderStatus(); showStatsBox(false); return; }
+  if (!isOpen() || pc.connectionState !== 'connected') { warnText = ''; renderStatus(); showStatsBox(false); return; }
+  if (now() - S.since > 10000) retry = 0; // it lasts (no picture may come: screen off)
   if (!cfg.screen) { warnWeak(worstRtt() > 80); prevStats = null; renderStatus(); showStatsBox(false); return; } // no picture to measure
   const myPc = pc, stats = await myPc.getStats().catch(() => null); // fails if it's just closing
-  if (!stats || myPc !== pc || !cfg.screen) return; // left, reconnected or screen off meanwhile
+  if (!stats || myPc !== pc || !isOpen() || !cfg.screen) return; // left, reconnected or screen off meanwhile
   let inb = null, pair = null;
   stats.forEach((s) => {
     if (s.type === 'inbound-rtp' && s.kind === 'video') inb = s;
     if (s.type === 'candidate-pair' && (s.nominated || s.selected) && s.state === 'succeeded') pair = s;
   });
   if (!inb) return;
+  if (inb.framesDecoded) retry = 0; // it works. Just connecting isn't enough: a locked PC connects, then hangs up, again and again
   const p = prevStats; prevStats = inb;
   if (!p) return;
   const dt = (inb.timestamp - p.timestamp) / 1000;
@@ -458,7 +469,7 @@ let zoomMode = false, zg = null, lastViewTap = { t: 0, x: 0, y: 0 };
 function setZoomMode(on) {
   resetTouch();
   zoomMode = on;
-  $('btnZoom').classList.toggle('on', on);
+  mark($('btnZoom'), on);
   flash(on ? 'Zoom mode: pinch, drag to look around. Your PC is not touched.' : 'Zoom mode off: touches control the PC again');
 }
 function zoomTouch(type, e) {
@@ -493,7 +504,7 @@ function zoomTouch(type, e) {
 surface.onclick = () => { if (takenOver) { retry = 0; connect(); } };
 surface.addEventListener('touchstart', (e) => {
   if (takenOver) return; // let the browser make a click of it
-  if (retryTimer && retry > 1) { retry = 0; connect(); } // waiting between tries: a touch means now
+  if (retryTimer && retry > 1) connect(); // waiting between tries: a touch means now
   e.preventDefault();
   cancelAnimationFrame(momentum); momentum = 0;
   if (!$('keys').hidden && !kbdOpen) showKeys(false); // back on the screen: close the Keys bar
@@ -619,7 +630,7 @@ kbd.value = SENTINEL;
 const mods = new Set(); // one-shot modifiers armed from the keys bar
 
 function modList() { return [...mods].map((m) => VK[m]); }
-function clearMods() { mods.clear(); document.querySelectorAll('#keys .mod').forEach((b) => b.classList.remove('armed')); }
+function clearMods() { if (mods.size) { mods.clear(); document.querySelectorAll('#keys .mod').forEach((b) => mark(b, false, 'armed')); } }
 function pressKey(vk) { send({ t: 'combo', mods: modList(), vk }); clearMods(); }
 function typeChars(s) {
   if (!s) return;
@@ -694,16 +705,14 @@ function toggleKeyboard() {
   if (kbdOpen) { kbd.blur(); return; }
   kbd.focus({ preventScroll: true });
 }
-kbd.addEventListener('focus', () => { kbdOpen = true; resetBox(); $('btnKbd').classList.add('on'); showKeys(true); });
-kbd.addEventListener('blur', () => { kbdOpen = false; resetBox(); $('btnKbd').classList.remove('on'); placeKeys(); bumpToolbar(); });
+kbd.addEventListener('focus', () => { kbdOpen = true; resetBox(); mark($('btnKbd'), true); showKeys(true); });
+kbd.addEventListener('blur', () => { kbdOpen = false; resetBox(); mark($('btnKbd'), false); placeKeys(); bumpToolbar(); });
 
-// Keep the extra-keys bar sitting just above the iOS keyboard.
+// Keep the extra-keys bar, and an open sheet, clear of the iOS keyboard.
 function placeKeys() {
-  const keys = $('keys'), vv = window.visualViewport;
-  if (kbdOpen && vv) {
-    const covered = innerHeight - vv.height - vv.offsetTop;
-    keys.style.bottom = Math.max(6, covered + 6) + 'px';
-  } else keys.style.bottom = '';
+  const vv = window.visualViewport, covered = vv ? innerHeight - vv.height - vv.offsetTop : 0;
+  $('keys').style.bottom = kbdOpen && vv ? Math.max(6, covered + 6) + 'px' : '';
+  for (const el of [sheet, pasteSheet]) { el.style.top = vv ? vv.offsetTop + 'px' : ''; el.style.bottom = Math.max(0, covered) + 'px'; }
 }
 if (window.visualViewport) { visualViewport.addEventListener('resize', placeKeys); visualViewport.addEventListener('scroll', placeKeys); }
 
@@ -721,13 +730,16 @@ const KEY_BAR = [
   ['Desktop', () => send({ t: 'combo', mods: [VK.Win], s: 'd' })],
   ['Close app', () => send({ t: 'combo', mods: [VK.Alt], vk: VK.F4 })],
 ];
+const ARROWS = { '←': 'Left', '↑': 'Up', '↓': 'Down', '→': 'Right' };
 for (const [label, act, sep] of KEY_BAR) {
   const b = document.createElement('button');
-  b.textContent = label;
+  if (ARROWS[label]) b.innerHTML = `<svg class="i ${ARROWS[label].toLowerCase()}" aria-hidden="true"><use href="#i-arrow"/></svg>`; // one arrow, turned
+  else b.textContent = label;
   if (sep) b.classList.add('sep');
+  if (ARROWS[label]) b.setAttribute('aria-label', ARROWS[label]);
   if (act === 'mod') {
-    b.classList.add('mod');
-    b.onclick = () => { if (mods.has(label)) mods.delete(label); else mods.add(label); b.classList.toggle('armed', mods.has(label)); };
+    b.classList.add('mod'); mark(b, false, 'armed');
+    b.onclick = () => { if (mods.has(label)) mods.delete(label); else mods.add(label); mark(b, mods.has(label), 'armed'); };
   } else b.onclick = () => { endWord(); act(); };
   // keep the iOS keyboard open while tapping the bar
   b.addEventListener('pointerdown', (e) => { if (kbdOpen) e.preventDefault(); });
@@ -780,10 +792,9 @@ const CHUNK = 4000; // characters in one message, well under the channel's limit
 let clipOutId = 0;
 function openPaste() {
   pasteBox.value = '';
-  pasteSheet.hidden = false;
-  pasteBox.focus();
+  openSheet(pasteSheet, pasteBox);
 }
-function closePaste() { pasteSheet.hidden = true; pasteBox.blur(); bumpToolbar(); }
+function closePaste() { pasteBox.blur(); closeSheet(pasteSheet); }
 // sendClipToPC: false means the text didn't go, so the sheet keeps it.
 function sendClipToPC(text) {
   if (!text) return true;
@@ -807,29 +818,43 @@ $('pasteCancel').onclick = closePaste;
 pasteSheet.addEventListener('click', (e) => { if (e.target === pasteSheet) closePaste(); });
 
 // ---------- toolbar + settings ----------
+// A sheet takes the focus and gives it back to the button that opened it.
+let opener = null;
+function openSheet(el, first) {
+  opener = document.activeElement === kbd ? null : document.activeElement;
+  el.hidden = false;
+  if (first) first.focus({ preventScroll: true });
+}
+function closeSheet(el) { el.hidden = true; if (opener) opener.focus({ preventScroll: true }); opener = null; bumpToolbar(); }
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || (sheet.hidden && pasteSheet.hidden)) return;
+  e.preventDefault(); e.stopPropagation(); // not for the PC
+  if (sheet.hidden) closePaste(); else closeSheet(sheet);
+}, true);
 function showKeys(on) {
   $('keys').hidden = !on;
-  $('btnKeys').classList.toggle('on', on);
+  mark($('btnKeys'), on);
   placeKeys();
   if (!on) bumpToolbar();
 }
 // The toolbar hides itself after a few idle seconds (••• brings it back).
 // It stays up while the Keys bar, the keyboard or Settings is open.
+function showToolbar(on) { $('toolbar').classList.toggle('hidden', !on); $('handle').setAttribute('aria-expanded', on); }
 const HIDE_MS = 4000;
 let hideTimer = 0;
 function bumpToolbar() {
   clearTimeout(hideTimer);
   hideTimer = setTimeout(() => {
-    if ($('keys').hidden && !kbdOpen && sheet.hidden && pasteSheet.hidden) $('toolbar').classList.add('hidden');
+    if ($('keys').hidden && !kbdOpen && sheet.hidden && pasteSheet.hidden && !$('toolbar').querySelector(':focus-visible')) showToolbar(false);
   }, HIDE_MS);
 }
 $('toolbar').addEventListener('pointerdown', bumpToolbar);
 $('keys').addEventListener('pointerdown', bumpToolbar);
 function setMode(m) {
   cfg.mode = m; store.set('mode', m);
-  document.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === m));
+  document.querySelectorAll('[data-mode]').forEach((b) => mark(b, b.dataset.mode === m));
 }
-document.querySelectorAll('[data-mode]').forEach((b) => (b.onclick = () => setMode(b.dataset.mode)));
+document.querySelectorAll('[data-mode]').forEach((b) => (b.onclick = () => { setMode(b.dataset.mode); flash(b.getAttribute('aria-label')); }));
 $('btnKbd').addEventListener('pointerdown', (e) => { if (kbdOpen) e.preventDefault(); });
 $('btnKbd').onclick = toggleKeyboard;
 $('btnKeys').onclick = () => showKeys($('keys').hidden);
@@ -838,8 +863,7 @@ btnFit.onclick = () => view.reset();
 // Wi-Fi and the PC to themselves. Remembered, like the touch mode.
 function setScreen(on) {
   cfg.screen = on; store.set('screen', on);
-  $('btnScreen').classList.toggle('on', on);
-  $('btnScreen').setAttribute('aria-pressed', on);
+  mark($('btnScreen'), on);
   $('btnZoom').hidden = !on; $('screenOff').hidden = on;
   video.style.visibility = on ? '' : 'hidden';
   send({ t: 'screen', d: on });
@@ -848,7 +872,7 @@ function setScreen(on) {
   tapStart.hidden = true; warnText = ''; showStatsBox(false); renderStatus();
   view.reset();
 }
-$('btnScreen').onclick = () => setScreen(!cfg.screen);
+$('btnScreen').onclick = () => { setScreen(!cfg.screen); if (cfg.screen) flash('Screen on'); };
 $('btnZoom').onclick = () => setZoomMode(!zoomMode);
 // Park the ••• handle in the black bar beside the picture (landscape) so it
 // doesn't cover the PC's system tray and clock in the bottom-right corner.
@@ -859,7 +883,7 @@ function placeHandle() {
   hd.style.right = beside ? Math.max(4, (rightGap - w) / 2) + 'px' : '';
   hd.style.bottom = beside ? Math.round(H * 0.18) + 'px' : ''; // below the notch, clear of the rounded corner
 }
-$('handle').onclick = () => { if (!$('toolbar').classList.toggle('hidden')) bumpToolbar(); };
+$('handle').onclick = () => { const on = $('toolbar').classList.contains('hidden'); showToolbar(on); if (on) bumpToolbar(); };
 
 const sheet = $('sheet');
 // How to add the page to the Home Screen in the browser it's open in. All iPhone
@@ -876,14 +900,14 @@ $('btnSettings').onclick = () => {
   const a2 = $('a2hs');
   a2.hidden = !!navigator.standalone || matchMedia('(display-mode: standalone)').matches;
   a2.innerHTML = 'Tip: ' + homeScreenSteps() + ' to open Fingertip full screen, like an app.';
-  sheet.hidden = false;
+  openSheet(sheet, kbdOpen ? null : sheet.firstElementChild); // an open keyboard stays open
 };
 $('sens').oninput = (e) => { cfg.sens = +e.target.value; store.set('sens', cfg.sens); };
 $('scroll').oninput = (e) => { cfg.scroll = +e.target.value; store.set('scroll', cfg.scroll); };
 $('showStats').onchange = (e) => { cfg.stats = e.target.checked; store.set('stats', cfg.stats); if (!cfg.stats) showStatsBox(false); }; // report() shows it
-$('btnReconnect').onclick = () => { sheet.hidden = true; retry = 0; connect(); bumpToolbar(); };
-$('btnClose').onclick = () => { sheet.hidden = true; bumpToolbar(); };
-sheet.addEventListener('click', (e) => { if (e.target === sheet) { sheet.hidden = true; bumpToolbar(); } });
+$('btnReconnect').onclick = () => { closeSheet(sheet); retry = 0; connect(); };
+$('btnClose').onclick = () => closeSheet(sheet);
+sheet.addEventListener('click', (e) => { if (e.target === sheet) closeSheet(sheet); });
 
 setMode(cfg.mode);
 setScreen(cfg.screen);

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/logo.svg" width="96" alt="Fingertip logo: a fingertip pressing a screen">
+  <img src="docs/assets/logo.svg" width="96" alt="Fingertip logo: a fingertip and its touch ripple">
 </p>
 
 <h1 align="center">Fingertip</h1>
@@ -156,6 +156,8 @@ Open a section below to see how it works.
 | Drag | Drag from there |
 | Hold | Right-click there |
 
+With `-output`, touches land on the monitor you see on the phone, not on the main one.
+
 Touches near the edge of the picture land exactly on the PC's edge, so the taskbar, close buttons and scrollbars are easy to hit.
 
 </details>
@@ -240,11 +242,11 @@ Pass these to `run.ps1`, `fingertip` or `Start Fingertip.cmd`.
 
 | Option | Default | Does |
 |---|---|---|
-| `-bitrate` | `20M` | The most the video may use. Try `8M` if your Wi-Fi is busy. |
+| `-bitrate` | `20M` | The most the video may use. Try `8M` if your Wi-Fi is busy. Write the `M` or `k`: a plain `20` means 20 bits per second and is refused. |
 | `-adaptive` | `true` | Lower the bitrate on its own when the Wi-Fi struggles. `-adaptive=false` keeps it fixed. |
-| `-encoder` | `auto` | Force one: `nvenc`, `amf`, `qsv` or `x264` (CPU) |
-| `-fps` | `60` | Frame rate. 30 with the CPU encoder. |
-| `-output` | `0` | Which monitor to stream. `0` is the main one. |
+| `-encoder` | `auto` | Force one: `nvenc`, `amf`, `qsv` or `x264` (CPU). If it doesn't work on this PC, Fingertip says so and stops (with autostart, it tries again when a phone connects). |
+| `-fps` | `60` | Frame rate, 1 to 1000. 30 with the CPU encoder unless you set it. |
+| `-output` | `0` | Which monitor to stream. `0` is the main one. The numbers count the monitors on the first graphics card. |
 | `-awake` | off | Keep the PC awake while it's plugged in or a phone is connected. Off, the PC sleeps as usual. |
 | `-new-token` | | Unpair every phone and make a new QR code |
 | `-http`, `-udp` | `8080`, `8189` | Ports for the page and for video |
@@ -257,6 +259,7 @@ Pass these to `run.ps1`, `fingertip` or `Start Fingertip.cmd`.
 | The phone says it can't reach the PC | Check both are on the same Wi-Fi. Fingertip refuses phones on another network, such as a guest network, a VPN or mobile data. Then check the Windows firewall allows `fingertip.exe` on Public networks, and that no Block rule exists for it. |
 | The icon worked before, but not now | Check the PC is on, signed in and not asleep, and that Fingertip is running. If the router gave the PC a new address, scan the QR code again. To avoid that, change the address in the link to your PC's name, such as `http://my-pc.local:8080/?k=...`, before you add it to the Home Screen. |
 | "This phone is not paired" | Scan the QR code again. With autostart on, type `fingertip` to see it. |
+| "Another device is using your PC" | Another phone or tab connected, and only one can at a time. Tap the screen to take the PC back. |
 | The phone shows "Tap to start" | The iPhone is in Low Power Mode, which stops video from starting on its own. Tap the button, or turn Low Power Mode off. |
 | Laggy, or the picture freezes | Move closer to the router, or try its other band (2.4 or 5 GHz) on the PC and the phone. Turn on **Stats for nerds** in Settings to see speed, loss and delay. |
 | A yellow dot in the corner | The Wi-Fi is weak, or the PC has lowered the quality to keep the picture smooth. It clears when the link improves. |
@@ -266,7 +269,7 @@ Pass these to `run.ps1`, `fingertip` or `Start Fingertip.cmd`.
 ## Limits
 
 - Admin prompts (UAC) and the lock screen can't be controlled yet.
-- One phone at a time. A new connection replaces the old one.
+- One phone at a time. A new connection replaces the old one, and the old phone doesn't reconnect until you tap it or open the app again.
 - One monitor at a time. `-output` picks which.
 - No audio yet. The clipboard syncs text only.
 
@@ -279,6 +282,8 @@ agent/
   session.go           one phone connection (WebRTC)
   encoder.go           encoder choice, FFmpeg capture, switching, adaptive bitrate
   input_windows.go     mouse and keyboard via SendInput
+  inputmath.go         the arithmetic behind it
+  monitor_windows.go   where the captured monitor is on the desktop
   clipsync.go          clipboard sync
   static.go            serves the phone page, compressed
   netguard.go          refuses devices outside the PC's network
@@ -289,7 +294,7 @@ run.ps1                install what's missing, build and run, autostart
 package.ps1            build the portable zip
 ```
 
-From `agent/`, `go run ./cmd/probe -key <key>` acts as a phone. It checks pairing, video and the control channel. Add `-full` to also check keyframe requests, the bitrate steps and clipboard sync. That run replaces the text on your PC clipboard. The key is in `%APPDATA%\Fingertip\config.json`.
+From `agent/`, `go run ./cmd/probe -key <key>` acts as a phone. It checks pairing, video and the control channel. Add `-full` to also check keyframe requests, the bitrate steps and clipboard sync. That run replaces the text on your PC clipboard. Add `-touch` to check where the pointer lands. It moves the cursor for about 5 seconds and never clicks. The key is in `%APPDATA%\Fingertip\config.json`.
 
 [docs/STATUS.md](docs/STATUS.md) has the project status. [docs/phase0-latency-verdict.md](docs/phase0-latency-verdict.md) has the latency tests behind the design.
 

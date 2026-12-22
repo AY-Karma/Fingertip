@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"io/fs"
 	"log"
 	"net/http"
 	"path"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -27,6 +29,23 @@ var webTypes = map[string]string{
 type staticFile struct {
 	ctype, etag string
 	raw, gz     []byte // gz is nil when compressing doesn't help
+	csp         string // pages only
+}
+
+var inlineCode = regexp.MustCompile(`(?s)<(script|style)>(.*?)</(?:script|style)>`)
+
+// pagePolicy lets a page run only the scripts and styles that Fingertip itself
+// serves, plus the ones written in the page. It says nothing about media: a
+// browser that applied it to the live video would show no picture.
+func pagePolicy(html []byte) string {
+	allow := map[string]string{"script": "'self'", "style": "'self'"}
+	html = bytes.ReplaceAll(html, []byte("\r\n"), []byte("\n")) // browsers do this before they compare
+	for _, m := range inlineCode.FindAllSubmatch(html, -1) {
+		sum := sha256.Sum256(m[2])
+		allow[string(m[1])] += " 'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+	}
+	return "script-src " + allow["script"] + "; style-src " + allow["style"] +
+		"; connect-src 'self'; img-src 'self' data:; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 }
 
 // staticHandler serves the phone app from memory. Text files are compressed
@@ -50,6 +69,9 @@ func staticHandler(fsys fs.FS, build string) http.Handler {
 		} else if f.ctype != "image/png" {
 			f.gz = gzipped(b)
 		}
+		if path.Ext(p) == ".html" {
+			f.csp = pagePolicy(b)
+		}
 		files["/"+p] = f
 		return nil
 	})
@@ -68,6 +90,12 @@ func staticHandler(fsys fs.FS, build string) http.Handler {
 		h, body, etag := w.Header(), f.raw, f.etag
 		h.Set("Cache-Control", "no-cache") // keep a copy, but ask before using it
 		h.Set("Content-Type", f.ctype)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer") // the page's address has the pairing key in it
+		if f.csp != "" {
+			h.Set("Content-Security-Policy", f.csp)
+			h.Set("X-Frame-Options", "DENY")
+		}
 		if f.gz != nil {
 			h.Set("Vary", "Accept-Encoding")
 			if acceptsGzip(r) {

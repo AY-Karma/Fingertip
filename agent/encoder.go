@@ -78,7 +78,7 @@ func (e *encoder) askKeyframe() bool {
 	return err == nil
 }
 
-// The PC's video encoder, picked at startup: the first of these that works.
+// The PC's video encoder, picked once, at startup: the first of these that works.
 // Hardware encoders cost almost no CPU; x264 (the CPU) is the fallback for
 // PCs without one, and runs at 30 fps unless -fps says otherwise.
 var encoderKinds = []struct{ id, label string }{
@@ -145,44 +145,35 @@ func ffmpegArgsFor(kind string, c encCfg, output []string) []string {
 }
 
 // pickEncoder tries each encoder with one real captured frame and returns the
-// first that works (about half a second each), starting with prev if there is
-// one. It returns "" when none does, which also happens while the screen is locked.
-func pickEncoder(ff, prev string) string {
+// first that works (about half a second each). It returns "" when none does, which
+// also happens while the screen is locked.
+func pickEncoder(ff string) string {
 	want := strings.ToLower(*flagEncoder)
-	var order []string
+	again := encoderKinds[:0:0] // failed to capture, which says nothing about the encoder
 	for _, k := range encoderKinds {
-		if k.id == prev {
-			order = append([]string{k.id}, order...)
-		} else if want == "auto" || want == k.id {
-			order = append(order, k.id)
+		if want != "auto" && want != k.id {
+			continue
 		}
-	}
-	var again []string // failed to capture, which says nothing about the encoder
-	for _, kind := range order {
-		err := tryEncoder(ff, kind)
+		err := tryEncoder(ff, k.id)
 		if err != nil {
 			if want != "auto" {
-				log.Printf("encoder %s doesn't work right now: %v", kind, err)
+				log.Printf("encoder %s doesn't work right now: %v", k.id, err)
 			}
 			if strings.Contains(err.Error(), "ddagrab") { // FFmpeg names the capture filter then
-				again = append(again, kind)
+				again = append(again, k)
 			}
 			continue
 		}
 		// The screen may have been locked until a moment ago. Ask again before settling
 		// for the CPU, or a PC with a graphics card would stay on it.
 		for _, better := range again {
-			if kind == "x264" && tryEncoder(ff, better) == nil {
-				kind = better
+			if k.id == "x264" && tryEncoder(ff, better.id) == nil {
+				k = better
 				break
 			}
 		}
-		for _, k := range encoderKinds {
-			if k.id == kind {
-				log.Printf("video encoder: %s", k.label)
-			}
-		}
-		return kind
+		log.Printf("video encoder: %s", k.label)
+		return k.id
 	}
 	return ""
 }
@@ -223,26 +214,11 @@ func ensureEncoder(ff string) string {
 	if k := chosenEncoder.Load(); k != nil { // picked while waiting
 		return *k
 	}
-	k := pickEncoder(ff, "")
+	k := pickEncoder(ff)
 	if k != "" {
 		chosenEncoder.Store(&k)
 	}
 	return k
-}
-
-// repickEncoder checks the encoder again after capture kept failing: a dock or a
-// switch of graphics card can take it away. Connections don't wait for it. They
-// go on with the old one until another is known to work, because the usual cause
-// is a UAC prompt or the lock screen, and that passes by itself.
-func repickEncoder(ff string) {
-	old := chosenEncoder.Load()
-	if old == nil || strings.ToLower(*flagEncoder) != "auto" || !pickMu.TryLock() {
-		return
-	}
-	defer pickMu.Unlock()
-	if k := pickEncoder(ff, *old); k != "" {
-		chosenEncoder.Store(&k)
-	}
 }
 
 // parseKbps reads "20M", "8000k" or "8000000".
@@ -387,18 +363,47 @@ func (s *session) startLocked(why string) {
 	e := &encoder{cfg: s.wantCfg}
 	s.next = e
 	s.lastSwitch = time.Now()
-	starting.Add(1)
 	go s.launch(e, why)
 }
 
-// starting counts the FFmpegs being started, so that quitting can wait for them
-// (main.go): one that starts at that moment isn't in the job object yet.
-var starting sync.WaitGroup
+// starting is held (shared) while an FFmpeg starts. Quitting takes it for good
+// (main.go), which waits for those and lets no other start: one that starts at
+// that moment isn't in the job object yet and would stay behind.
+var starting sync.RWMutex
+
+// While the PC is locked or asks for permission (UAC), every capture fails at
+// once, and the phone keeps reconnecting. The first tries come right after each
+// other, because the screen may just be waking up. Then they slow down, whatever
+// the phone does, so a locked PC isn't kept busy.
+const (
+	freeMisses = 6
+	missPause  = 5 * time.Second
+)
+
+var (
+	misses    atomic.Int32 // captures that failed since the last picture, in any session
+	lastStart atomic.Int64 // Unix ns
+)
 
 // launch starts FFmpeg for e and reads it until it ends.
 func (s *session) launch(e *encoder, why string) {
-	cmd, stdin, out, err := startFFmpeg(s.ff, ffmpegArgs(s.enc, e.cfg), canAskKeyframe(s.enc), &prefixWriter{p: fmt.Sprintf("[s%d ffmpeg] ", s.id)})
-	starting.Done()
+	if misses.Load() >= freeMisses {
+		time.Sleep(time.Until(time.Unix(0, lastStart.Load()).Add(missPause)))
+		s.mu.Lock()
+		wanted := s.next == e && !s.closed
+		s.mu.Unlock()
+		if !wanted {
+			return
+		}
+	}
+	lastStart.Store(time.Now().UnixNano())
+	start := startFFmpeg
+	if s.start != nil {
+		start = s.start
+	}
+	starting.RLock()
+	cmd, stdin, out, err := start(s.ff, ffmpegArgs(s.enc, e.cfg), canAskKeyframe(s.enc), &prefixWriter{p: fmt.Sprintf("[s%d ffmpeg] ", s.id)})
+	starting.RUnlock()
 	if err != nil {
 		log.Printf("[s%d] ffmpeg: %v", s.id, err)
 		s.encoderEnded(e, err)
@@ -433,8 +438,9 @@ func (s *session) launch(e *encoder, why string) {
 	s.encoderEnded(e, err)
 }
 
-// startFFmpeg is a variable so that tests can make it slow.
-var startFFmpeg = func(ff string, args []string, commands bool, stderr io.Writer) (cmd *exec.Cmd, stdin io.Writer, out io.ReadCloser, err error) {
+type ffmpegStarter func(ff string, args []string, commands bool, stderr io.Writer) (*exec.Cmd, io.Writer, io.ReadCloser, error)
+
+func startFFmpeg(ff string, args []string, commands bool, stderr io.Writer) (cmd *exec.Cmd, stdin io.Writer, out io.ReadCloser, err error) {
 	cmd = exec.Command(ff, args...)
 	cmd.Stderr = stderr
 	if out, err = cmd.StdoutPipe(); err != nil {
@@ -489,6 +495,7 @@ func (s *session) encoderEnded(e *encoder, err error) {
 // mode changed). It starts it again, unless it keeps failing.
 func (s *session) captureFailedLocked(err error) {
 	now := time.Now()
+	misses.Add(1)
 	s.failures = append(s.failures, now)
 	for len(s.failures) > 0 && now.Sub(s.failures[0]) > 20*time.Second {
 		s.failures = s.failures[1:]
@@ -496,7 +503,6 @@ func (s *session) captureFailedLocked(err error) {
 	if len(s.failures) >= 3 {
 		log.Printf("[s%d] capture keeps stopping (%v); disconnecting so the phone reconnects", s.id, err)
 		go s.close("capture failed")
-		go repickEncoder(s.ff)
 		return
 	}
 	s.startLocked(fmt.Sprintf("capture stopped (%v), restarting", err))
@@ -519,6 +525,9 @@ func (s *session) onFrame(e *encoder, au []byte) {
 	live := s.live == e && !s.closed
 	dc := s.dc
 	s.mu.Unlock()
+	if switched {
+		misses.Store(0)
+	}
 	old.kill()
 	if switched && dc != nil {
 		s.sendRate()

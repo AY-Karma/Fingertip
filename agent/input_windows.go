@@ -16,7 +16,6 @@ var (
 	user32                 = windows.NewLazySystemDLL("user32.dll")
 	procSendInput          = user32.NewProc("SendInput")
 	procGetCursorPos       = user32.NewProc("GetCursorPos")
-	procGetAsyncKeyState   = user32.NewProc("GetAsyncKeyState")
 	procGetSystemMetrics   = user32.NewProc("GetSystemMetrics")
 	procMapVirtualKeyW     = user32.NewProc("MapVirtualKeyW")
 	procVkKeyScanW         = user32.NewProc("VkKeyScanW")
@@ -45,6 +44,14 @@ type keyInput struct {
 	extra uintptr
 	_     [8]byte
 }
+
+// Building fails here if a layout ever differs from what Windows expects.
+var (
+	_ [40]byte = [unsafe.Sizeof(mouseInput{})]byte{}
+	_ [32]byte = [unsafe.Offsetof(mouseInput{}.extra)]byte{}
+	_ [40]byte = [unsafe.Sizeof(keyInput{})]byte{}
+	_ [24]byte = [unsafe.Offsetof(keyInput{}.extra)]byte{}
+)
 
 const (
 	inputMouse    = 0
@@ -144,16 +151,6 @@ func cursorPos() (x, y int32, ok bool) {
 	var p struct{ X, Y int32 }
 	r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&p)))
 	return p.X, p.Y, r != 0
-}
-
-// mouseHeld reports whether any mouse button is down, on the PC or from the phone.
-func mouseHeld() bool {
-	for _, vk := range []uintptr{1, 2, 4, 5, 6} { // left, right, middle, and the two side buttons
-		if r, _, _ := procGetAsyncKeyState.Call(vk); r&0x8000 != 0 {
-			return true
-		}
-	}
-	return false
 }
 
 func moveRelative(dx, dy int32) {

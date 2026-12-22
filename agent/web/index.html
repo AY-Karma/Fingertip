@@ -16,49 +16,66 @@
 <title>Fingertip</title>
 </head>
 <body>
+<!-- One icon set: 20x20, 1.5 lines, round ends. -->
+<svg width="0" height="0" aria-hidden="true" class="sprite">
+  <symbol id="i-trackpad" viewBox="0 0 20 20"><rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/><path d="M2.5 12h15M10 12v4.5"/></symbol>
+  <symbol id="i-touch" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7"/><circle cx="10" cy="10" r="2.25" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-keyboard" viewBox="0 0 20 20"><rect x="1.75" y="4.5" width="16.5" height="11" rx="2.5"/><path d="M5.25 8h.01M8.4 8h.01M11.6 8h.01M14.75 8h.01M7 12h6"/></symbol>
+  <symbol id="i-keys" viewBox="0 0 20 20"><rect x="3" y="3" width="14" height="14" rx="3"/><path d="M7.25 11.25 10 8.5l2.75 2.75"/></symbol>
+  <symbol id="i-screen" viewBox="0 0 20 20"><rect x="2" y="3.5" width="16" height="10.5" rx="2"/><path d="M7 17h6"/><path class="slash" d="M3 18 17 2"/></symbol>
+  <symbol id="i-zoom" viewBox="0 0 20 20"><circle cx="9" cy="9" r="5.75"/><path d="m13.25 13.25 4 4M9 6.75v4.5M6.75 9h4.5"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 20 20"><path d="M2.5 6.5h7M14.5 6.5h3M2.5 13.5h3M10.5 13.5h7"/><circle cx="12" cy="6.5" r="2.25"/><circle cx="8" cy="13.5" r="2.25"/></symbol>
+  <symbol id="i-more" viewBox="0 0 20 20"><path d="M5 10h.01M10 10h.01M15 10h.01" stroke-width="2.25"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 20 20"><path d="M16 10H4.5M9 5.25 4.25 10 9 14.75"/></symbol>
+  <symbol id="i-paste" viewBox="0 0 20 20"><rect x="3.5" y="4" width="13" height="13.5" rx="2.5"/><path d="M7.5 4V2.5h5V4M7.5 9h5M7.5 12.5h3"/></symbol>
+</svg>
 <video id="video" autoplay muted playsinline disablepictureinpicture></video>
 <div id="screenOff" hidden>Screen off. Touches still control your PC.</div>
 <div id="surface"></div>
 <button id="tapStart" hidden>
-  <svg viewBox="0 0 72 72" width="72" height="72" aria-hidden="true"><circle cx="36" cy="36" r="36"/><path d="M29 23v26l21-13z"/></svg>
+  <svg viewBox="0 0 72 72" width="72" height="72" aria-hidden="true"><circle cx="36" cy="36" r="35"/><path d="M30 25v22l18-11z"/></svg>
   <b>Tap to start</b>
   <span>iPhone Low Power Mode stops video from starting on its own.</span>
 </button>
 
-<div id="status" class="chip" hidden></div>
+<div id="status" class="chip" role="status" hidden></div>
 <pre id="stats" hidden></pre>
 
 <textarea id="kbd" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="Keyboard input"></textarea>
 
-<div id="keys" class="bar" hidden></div>
+<div id="keys" class="bar" role="group" aria-label="Extra keys" hidden></div>
 
-<div id="toolbar" class="bar">
+<div id="toolbar" class="bar" role="group" aria-label="Toolbar">
   <div class="seg" role="group" aria-label="Touch mode">
-    <button data-mode="trackpad" class="on">Trackpad</button>
-    <button data-mode="touch">Touch</button>
+    <button data-mode="trackpad" class="on" aria-label="Trackpad"><svg class="i" aria-hidden="true"><use href="#i-trackpad"/></svg></button>
+    <button data-mode="touch" aria-label="Touch"><svg class="i" aria-hidden="true"><use href="#i-touch"/></svg></button>
   </div>
-  <button id="btnKbd" aria-label="Keyboard">Keyboard</button>
-  <button id="btnKeys" aria-label="Extra keys">Keys</button>
-  <button id="btnScreen" aria-label="Show the PC screen on the phone"><svg viewBox="0 0 20 18" width="18" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="1.5" y="1.5" width="17" height="11.5" rx="2"/><path d="M6.5 16.5h7"/></svg></button>
-  <button id="btnZoom" aria-label="Zoom mode: magnify on the phone only">Zoom</button>
+  <button id="btnKbd" class="sep" aria-pressed="false" aria-label="Keyboard"><svg class="i" aria-hidden="true"><use href="#i-keyboard"/></svg></button>
+  <button id="btnKeys" aria-pressed="false" aria-label="Keys: extra keys"><svg class="i" aria-hidden="true"><use href="#i-keys"/></svg></button>
+  <button id="btnScreen" class="sep" aria-label="Show the PC screen on the phone"><svg class="i" aria-hidden="true"><use href="#i-screen"/></svg></button>
+  <button id="btnZoom" aria-pressed="false" aria-label="Zoom mode: magnify on the phone only"><svg class="i" aria-hidden="true"><use href="#i-zoom"/></svg></button>
   <button id="btnFit" aria-label="Reset zoom" hidden>1×</button>
-  <button id="btnSettings" aria-label="Settings">⚙</button>
+  <button id="btnSettings" class="sep" aria-label="Settings"><svg class="i" aria-hidden="true"><use href="#i-settings"/></svg></button>
 </div>
-<button id="handle" aria-label="Show or hide toolbar">•••</button>
+<button id="handle" aria-label="Toolbar" aria-expanded="true" aria-controls="toolbar"><svg class="i" aria-hidden="true"><use href="#i-more"/></svg></button>
 
 <div id="sheet" class="sheet" hidden>
-  <div class="card">
-    <h2>Settings</h2>
+  <div class="card" role="dialog" aria-modal="true" aria-labelledby="sheetTitle" tabindex="-1">
+    <h2 id="sheetTitle">Settings</h2>
     <label>Pointer speed <input id="sens" type="range" min="0.5" max="5" step="0.1"></label>
     <label>Scroll speed <input id="scroll" type="range" min="0.5" max="4" step="0.1"></label>
-    <label class="row"><input id="showStats" type="checkbox"> Stats for nerds</label>
-    <div class="help">
-      <b>Trackpad:</b> drag to move · tap to click · hold, then drag to grab and move things · two-finger tap to right-click · two-finger drag to scroll · pinch to zoom · three-finger tap for the keyboard.<br>
-      <b>Touch:</b> tap where you want to click · drag to drag · hold to right-click.<br>
-      <b>Zoom</b> button: magnify the picture on your phone only. Pinch to zoom, drag to look around, double-tap to zoom in or back out. Your PC is not touched. Tap Zoom again to control the PC.<br>
-      <b>Screen</b> button (the monitor icon): turn the picture off when you only need the trackpad and keyboard. Your PC then stops capturing and sending its screen.<br>
-      <b>Clipboard:</b> text you copy on the PC is put on your phone clipboard at your next touch. To send phone text to the PC, open Keys → <b>Paste from phone</b>.
-    </div>
+    <label>Stats for nerds <input id="showStats" type="checkbox" role="switch"></label>
+    <details class="help">
+      <summary>How it works</summary>
+      <dl>
+      <dt><svg class="i" aria-hidden="true"><use href="#i-trackpad"/></svg>Trackpad</dt><dd>Drag to move, tap to click. Hold, then drag to grab things.<br>Two fingers: tap to right-click, drag to scroll, pinch to zoom.<br>Three fingers: tap for the keyboard.</dd>
+      <dt><svg class="i" aria-hidden="true"><use href="#i-touch"/></svg>Touch</dt><dd>Tap where you want to click. Drag to drag. Hold to right-click.</dd>
+      <dt><svg class="i" aria-hidden="true"><use href="#i-keys"/></svg>Keys</dt><dd>Esc, Ctrl, arrows and shortcuts such as Copy and Paste.</dd>
+      <dt><svg class="i" aria-hidden="true"><use href="#i-screen"/></svg>Screen</dt><dd>Turns the picture off when you only need the trackpad and keyboard. Your PC then stops capturing its screen.</dd>
+      <dt><svg class="i" aria-hidden="true"><use href="#i-zoom"/></svg>Zoom</dt><dd>Magnifies on your phone only. Pinch, drag to look around, double-tap for in and out. Tap Zoom again to control the PC.</dd>
+      <dt><svg class="i" aria-hidden="true"><use href="#i-paste"/></svg>Clipboard</dt><dd>Text you copy on the PC reaches your phone at your next touch. To send text the other way: Keys, then <b>Paste from phone</b>.</dd>
+      </dl>
+    </details>
     <p id="a2hs" class="help" hidden></p>
     <div class="row">
       <button id="btnReconnect">Reconnect</button>
@@ -68,10 +85,10 @@
 </div>
 
 <div id="pasteSheet" class="sheet" hidden>
-  <div class="card">
-    <h2>Phone clipboard → PC</h2>
-    <textarea id="pasteBox" rows="4" placeholder="Tap here, then tap Paste" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
-    <label class="row"><input id="pasteAuto" type="checkbox" checked> Also paste it on the PC</label>
+  <div class="card" role="dialog" aria-modal="true" aria-labelledby="pasteTitle">
+    <h2 id="pasteTitle">Paste from phone</h2>
+    <textarea id="pasteBox" rows="4" aria-label="Text for the PC" placeholder="Tap here, then tap Paste" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false"></textarea>
+    <label>Also paste it on the PC <input id="pasteAuto" type="checkbox" role="switch" checked></label>
     <div class="row">
       <button id="pasteCancel">Cancel</button>
       <button id="pasteSend" class="primary">Send</button>
