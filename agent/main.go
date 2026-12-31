@@ -177,6 +177,14 @@ func main() {
 	// On Windows, SIGTERM is the window being closed, signing out or shutting down.
 	// All of them must let go of keys and buttons the phone holds.
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	if *flagBackgrnd {
+		go runTray(func() {
+			select {
+			case sig <- os.Interrupt:
+			default: // already stopping
+			}
+		})
+	}
 	<-sig
 	log.Printf("shutting down")
 	closeCurrent("shutdown")

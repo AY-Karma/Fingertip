@@ -77,14 +77,14 @@ Turn on autostart and you can connect at any time by tapping the icon on your ph
 fingertip autostart on
 ```
 
-Fingertip then runs without a window. It starts within a minute of signing in to Windows, and comes back if it stops. If the PC's screen has turned off, connecting turns it back on.
+Fingertip then runs without a window, as an icon by the clock. Windows puts it in the hidden icons menu (**^**); drag it onto the taskbar if you want it always in view. Point at it to see whether a phone is connected. It starts within a minute of signing in to Windows, and comes back if it stops. If the PC's screen has turned off, connecting turns it back on.
 
 > [!NOTE]
 > The PC has to be on, awake, signed in and unlocked. Fingertip doesn't change when your PC sleeps, and a sleeping PC can't be reached from the phone.
 
 | To | Do this |
 |---|---|
-| Stop it | `fingertip autostart off` |
+| Stop it | Click the icon by the clock, then **Stop Fingertip**. Or type `fingertip autostart off`. To start it again, type `fingertip autostart on`. |
 | Add another phone | Open `http://<your PC's name>.local:8080` on it, or type `fingertip` to see the QR code. That takes over from the hidden copy, which returns within a minute after you press <kbd>Ctrl</kbd>+<kbd>C</kbd>. |
 | Use your own settings | Add them at the end, such as `fingertip autostart on -bitrate 8M` |
 
@@ -118,7 +118,7 @@ This needs the `fingertip` command from the first setup section above, and isn't
 > - Fingertip refuses devices outside the PC's own network. Still, never open ports 8080, 8443 or 8189 on your router. It isn't built to face the internet.
 >
 > **Your PC**
-> - With autostart on, Fingertip runs without a window, so nothing on the PC shows that it's there or that a phone is connected.
+> - With autostart on, Fingertip runs without a window. Only its icon by the clock, usually in the hidden icons menu, shows that it's there and whether a phone is connected.
 > - Fingertip only works while the PC is unlocked, and an unlocked PC can be used by anyone near it. Lock it when you don't need the phone connection.
 > - While a phone is connected, any text you copy on the PC is sent to it, passwords included.
 
@@ -305,6 +305,7 @@ agent/
   static.go            serves the phone page, compressed
   netguard.go          refuses devices outside the PC's network
   awake_windows.go     screen on when a phone connects, -awake
+  tray_windows.go      the icon by the clock, with autostart
   web/                 the phone app (plain HTML, CSS, JS, no build step)
   cmd/probe/           a fake phone for smoke tests
   cmd/hidden/          starts the agent without a window, for autostart

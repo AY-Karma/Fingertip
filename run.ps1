@@ -44,6 +44,8 @@ function Find-FFmpeg {
 function Stop-Fingertip {
   # Only this folder's copy. Its FFmpeg stops with it.
   Get-Process fingertip -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | ForEach-Object {
+    cmd /c "taskkill /PID $($_.Id) >nul 2>&1"   # ask first, so the hidden copy takes its icon by the clock away
+    if ($_.WaitForExit(2000)) { return }
     Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue   # it may have just stopped by itself
     $_.WaitForExit(5000) | Out-Null
   }
