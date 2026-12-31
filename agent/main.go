@@ -4,12 +4,14 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"crypto/tls"
 	"embed"
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -19,6 +21,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/mdp/qrterminal/v3"
@@ -64,6 +68,11 @@ func main() {
 	initDPI()
 	if *flagBackgrnd {
 		logToFile()
+	} else {
+		log.SetOutput(newConsoleLog(os.Stderr))
+	}
+	if err := checkFlags(); err != nil { // now, not when the first phone connects
+		log.Fatal(err)
 	}
 	// Take the port first: a second copy stops here, before it touches the screen.
 	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", *flagHTTP))
@@ -77,11 +86,14 @@ func main() {
 	ff := findFFmpeg()
 	if *flagBackgrnd { // nobody may be at the PC: be reachable first
 		go func() {
-			if !ensureEncoder(ff, false) {
+			if ensureEncoder(ff, false) == "" {
 				log.Print("can't capture the screen yet; trying again when a phone connects")
 			}
 		}()
-	} else if !ensureEncoder(ff, true) {
+	} else if ensureEncoder(ff, true) == "" {
+		if want := strings.ToLower(*flagEncoder); want != "auto" {
+			log.Fatalf("encoder %s doesn't work on this PC right now (see above); leave out -encoder to let Fingertip pick one", want)
+		}
 		log.Fatal("no video encoder works on this PC (not even x264); is the screen captureable? Try updating graphics drivers")
 	}
 	dir := filepath.Join(os.Getenv("APPDATA"), "Fingertip")
@@ -111,12 +123,16 @@ func main() {
 	mux.HandleFunc("/bye", byeHandler(pair))
 	mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }) // setup.html looks for it
 	mux.Handle("/pair", pair)
+	// A wrong key is only noted. The key is 256 random bits, so guessing it is
+	// hopeless at any speed, and a delay or a lockout could hit the real phone.
+	var wrongKey rareLog
 	mux.HandleFunc("/offer", func(w http.ResponseWriter, r *http.Request) {
 		if ok, expired := pair.check(r.Header.Get("X-Pair-Key")); !ok {
 			why := "not paired"
 			if expired {
 				why = "pairing expired" // app.js looks for this
 			}
+			wrongKey.note("a device that isn't paired (any more) tried to connect", r.RemoteAddr)
 			http.Error(w, why, http.StatusUnauthorized)
 			return
 		}
@@ -124,11 +140,16 @@ func main() {
 	})
 
 	// Everything secret goes over HTTPS. Plain HTTP only explains how to set up a phone.
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute,
-		TLSConfig: &tls.Config{GetCertificate: ca.certificate},
-		ErrorLog:  log.New(&refusals{}, "", 0)}
+	// ReadTimeout ends a request whose body never arrives. It stops counting once the
+	// body is in, so it doesn't limit how long an offer takes to answer.
+	server := func(h http.Handler) *http.Server {
+		return &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 32 << 10}
+	}
+	srv := server(mux)
+	srv.TLSConfig = &tls.Config{GetCertificate: ca.certificate}
+	srv.ErrorLog = log.New(&refusals{}, "", 0)
 	go func() { log.Fatal(srv.ServeTLS(&localListener{Listener: secure}, "", "")) }()
-	plain := &http.Server{Handler: setupHandler(web, ca.cert.Raw, *flagHTTPS), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: time.Minute}
+	plain := server(setupHandler(web, ca.cert.Raw, *flagHTTPS))
 	go func() { log.Fatal(plain.Serve(&localListener{Listener: ln})) }()
 
 	fmt.Println()
@@ -149,14 +170,79 @@ func main() {
 			fmt.Printf("  other address: http://%s:%d  (%s)\n", ip.ip, *flagHTTP, ip.name)
 		}
 	}
-	fmt.Println("  Keep the phone on 5 GHz Wi-Fi. Ctrl+C to stop.")
+	fmt.Println("  Use the Wi-Fi band (2.4 or 5 GHz) with the stronger signal. Ctrl+C to stop.")
 	fmt.Println("===================================================")
 
 	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt)
+	// On Windows, SIGTERM is the window being closed, signing out or shutting down.
+	// All of them must let go of keys and buttons the phone holds.
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 	<-sig
 	log.Printf("shutting down")
-	closeCurrent()
+	closeCurrent("shutdown")
+	starting.Lock()
+}
+
+// checkFlags finds settings that could never work.
+func checkFlags() error {
+	if _, err := parseKbps(*flagBitrate); err != nil {
+		return err
+	}
+	if *flagFPS < 1 || *flagFPS > 1000 {
+		return fmt.Errorf("bad -fps %d (use e.g. 60)", *flagFPS)
+	}
+	want := strings.ToLower(*flagEncoder)
+	for _, k := range encoderKinds {
+		if want == k.id {
+			return nil
+		}
+	}
+	if want != "auto" {
+		return fmt.Errorf("unknown -encoder %q (use auto, nvenc, amf, qsv or x264)", *flagEncoder)
+	}
+	return nil
+}
+
+// consoleLog writes the log without ever holding up the stream. While somebody
+// has text selected in a Windows console, writing to it blocks, and with it
+// everything that wants to log.
+type consoleLog struct {
+	lines chan logLine
+	stuck atomic.Bool
+}
+
+type logLine struct {
+	text []byte
+	done chan struct{}
+}
+
+func newConsoleLog(w io.Writer) *consoleLog {
+	c := &consoleLog{lines: make(chan logLine, 1000)}
+	go func() {
+		for l := range c.lines {
+			w.Write(l.text)
+			c.stuck.Store(false)
+			close(l.done)
+		}
+	}()
+	return c
+}
+
+func (c *consoleLog) Write(b []byte) (int, error) {
+	l := logLine{bytes.Clone(b), make(chan struct{})}
+	select {
+	case c.lines <- l:
+	default:
+		return len(b), nil // blocked for very long: drop it
+	}
+	if !c.stuck.Load() { // normally wait, so that log.Fatal's last words get out
+		select {
+		case <-l.done:
+		case <-time.After(50 * time.Millisecond):
+			c.stuck.Store(true)
+		}
+	}
+	return len(b), nil
 }
 
 // refusals logs why a phone wouldn't make a secure connection. The setup page
@@ -213,13 +299,76 @@ func setupHandler(web fs.FS, cert []byte, port int) http.Handler {
 func logToFile() {
 	dir := filepath.Join(os.Getenv("APPDATA"), "Fingertip")
 	os.MkdirAll(dir, 0o700)
-	path := filepath.Join(dir, "agent.log")
-	if st, err := os.Stat(path); err == nil && st.Size() > 1<<20 {
+	if l, err := openFileLog(filepath.Join(dir, "agent.log")); err == nil {
+		log.SetOutput(l)
+	}
+}
+
+const maxLog = 1 << 20
+
+// fileLog starts a new file at 1 MB and keeps the one before it, so the log
+// stays small also when Fingertip runs for months.
+type fileLog struct {
+	path string
+	f    *os.File
+	size int64
+}
+
+func openFileLog(path string) (*fileLog, error) {
+	l := &fileLog{path: path}
+	if st, err := os.Stat(path); err == nil && st.Size() > maxLog {
 		os.Rename(path, path+".old")
 	}
-	if f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
-		log.SetOutput(f)
+	return l, l.open()
+}
+
+func (l *fileLog) open() (err error) {
+	l.f, err = os.OpenFile(l.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	l.size = 0
+	if err == nil {
+		if st, err := l.f.Stat(); err == nil {
+			l.size = st.Size()
+		}
 	}
+	return err
+}
+
+// Write is only called by package log, one line at a time.
+func (l *fileLog) Write(b []byte) (int, error) {
+	if l.size > maxLog {
+		l.f.Close() // Windows doesn't rename open files
+		if os.Rename(l.path, l.path+".old") != nil {
+			os.Truncate(l.path, 0) // something else has it open
+		}
+		l.open()
+	}
+	n, err := l.f.Write(b)
+	l.size += int64(n)
+	return n, err
+}
+
+// writeFileSafely writes next to the file and then swaps, so a crash or power cut
+// leaves the old file or the new one, never half of it.
+func writeFileSafely(path string, b []byte) error {
+	tmp := path + ".new"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Sync()
+	}
+	if e := f.Close(); err == nil {
+		err = e
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+	}
+	return err
 }
 
 type lanIP struct {

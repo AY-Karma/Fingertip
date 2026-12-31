@@ -112,15 +112,12 @@ func newSerial() *big.Int {
 	return n
 }
 
-// writeWhole replaces a file in one step, so a crash can't leave half of it.
+// writeWhole makes the folder if needed and replaces the file in one step.
 func writeWhole(path string, b []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	if err := os.WriteFile(path+".tmp", b, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(path+".tmp", path)
+	return writeFileSafely(path, b)
 }
 
 // certificate is the one to show now. The PC's addresses are looked up at most

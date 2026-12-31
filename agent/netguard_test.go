@@ -52,11 +52,17 @@ func TestListenerDropsOutsiders(t *testing.T) {
 	inside := &fakeConn{addr: "127.0.0.1:5001"}
 	l := &localListener{Listener: &fakeListener{conns: []*fakeConn{outside, inside}}}
 	c, err := l.Accept()
-	if err != nil || c != net.Conn(inside) {
+	if err != nil || c.(*countedConn).Conn != net.Conn(inside) {
 		t.Fatalf("got %v, %v; want the local connection", c, err)
 	}
-	if !outside.closed || l.refused != 1 {
+	if !outside.closed || l.refused.count != 1 {
 		t.Fatal("the outside connection was not dropped")
+	}
+	if inside.closed {
+		t.Fatal("the local connection was closed")
+	}
+	if c.Close(); !inside.closed {
+		t.Fatal("closing doesn't reach the connection itself")
 	}
 }
 

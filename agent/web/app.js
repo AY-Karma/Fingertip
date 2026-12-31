@@ -5,6 +5,9 @@
 const $ = (id) => document.getElementById(id);
 const video = $('video'), surface = $('surface'), statusEl = $('status'), statsEl = $('stats');
 
+// mark shows a button as on or off, to screen readers too.
+function mark(b, on, cls = 'on') { b.classList.toggle(cls, on); b.setAttribute('aria-pressed', on); }
+
 // ---------- settings (per phone) ----------
 const store = {
   get(k, d) { try { const v = localStorage.getItem('ft.' + k); return v == null ? d : JSON.parse(v); } catch { return d; } },
@@ -88,49 +91,62 @@ function renderStatus() {
 
 // ---------- connection ----------
 let appBuild = null; // the PC's app version this page was loaded with
-let pc = null, dc = null, ptrDc = null, retry = 0, retryTimer = 0, pingTimer = 0, statsTimer = 0, wakeLock = null, sessionId = '', offerReq = null;
+let pc = null, dc = null, ptrDc = null, retry = 0, retryTimer = 0, joinTimer = 0, pingTimer = 0, statsTimer = 0, wakeLock = null, sessionId = '', offerReq = null;
 const S = { rtt: 0, rttMax: 0, pings: [], weak: 0, // pings: when the unanswered ones went out
   rate: null, stuck: 0, since: 0 };
 
 const isOpen = () => !!dc && dc.readyState === 'open';
 const ACTS = new Set(['btn', 'key', 'combo', 'txt']); // the PC makes later moves wait for these
+// put sends on a channel. send() throws when the channel is closing or its buffer
+// is full; that must not break the touch or key being handled.
+function put(ch, o) { try { ch.send(JSON.stringify(o)); return true; } catch { return false; } }
 function send(o) {
-  if (!isOpen()) return;
+  if (!isOpen()) return false;
   // Without a connection a click would wait and land seconds later, on whatever
   // is there by then. Letting go of a button or key is always sent.
-  if (ACTS.has(o.t) && o.d !== false && pc.connectionState !== 'connected') return;
-  dc.send(JSON.stringify(o));
+  if (ACTS.has(o.t) && o.d !== false && pc.connectionState !== 'connected') return false;
+  if (!put(dc, o)) return false;
   if (ACTS.has(o.t)) out.acts++;
+  return true;
 }
 
 const OFFER_MS = 8000;
 async function connect() {
-  clearTimeout(retryTimer); retryTimer = 0;
+  stopRetry(); takenOver = false;
   teardown();
   if (!pairKey) return needPairing();
-  setStatus(retry ? 'Reconnecting…' : 'Connecting…');
+  if (!window.RTCPeerConnection) { setStatus("This browser can't connect: WebRTC is off or missing. Lockdown Mode on an iPhone turns it off; otherwise try Safari or Chrome."); return; }
+  if (!retry && statusText !== 'Reconnecting…') setStatus('Connecting…'); // when trying again, the reason stays up
   fetch('/ready', { cache: 'no-store' }).catch(() => {}); // opens the secure connection now, so the offer needn't wait for it
   const myPc = pc = new RTCPeerConnection({ iceServers: [] });
   const tr = myPc.addTransceiver('video', { direction: 'recvonly' });
+  let noH264 = false;
   try {
     const caps = RTCRtpReceiver.getCapabilities('video').codecs.filter((c) => /h264/i.test(c.mimeType));
     caps.sort((a, b) => (/42e01f/.test(b.sdpFmtpLine) - /42e01f/.test(a.sdpFmtpLine)) ||
       (/packetization-mode=1/.test(b.sdpFmtpLine) - /packetization-mode=1/.test(a.sdpFmtpLine)));
+    noH264 = !caps.length;
     if (caps.length && tr.setCodecPreferences) tr.setCodecPreferences(caps);
   } catch {}
   dc = myPc.createDataChannel('ctl', { ordered: true });
   ptrDc = myPc.createDataChannel('ptr', { ordered: false, maxRetransmits: 0 }); // never waits for a lost packet
   dc.onopen = () => {
     view.wants = false; view.askCursor();
+    endWord(); // what was typed before now didn't reach the PC
     send({ t: 'screen', d: cfg.screen }); // in case it was switched while connecting
     ping(); pingTimer = setInterval(ping, 500);
     clearInterval(statsTimer); statsTimer = setInterval(report, 1000);
   };
+  dc.onclose = () => { if (myPc === pc) scheduleRetry(5000); }; // the PC ended it: don't wait for ICE to notice
   dc.onmessage = (e) => {
-    const m = JSON.parse(e.data);
+    if (myPc !== pc) return; // e.g. "taken" for a connection this phone replaced itself
+    let m;
+    try { m = JSON.parse(e.data); } catch { return; }
+    if (!m) return;
     if (m.t === 'cur') view.follow(m.x, m.y);
     else if (m.t === 'clip') clipFromPC(m);
     else if (m.t === 'vol') volFromPC(m);
+    else if (m.t === 'taken') onTaken();
     else if (m.t === 'rate') { S.rate = m; renderStatus(); }
     else if (m.t === 'pong') {
       S.rtt = now() - m.t0; S.pings = S.pings.filter((t) => t > m.t0); S.rttMax = Math.max(S.rttMax, S.rtt);
@@ -147,10 +163,11 @@ async function connect() {
   myPc.onconnectionstatechange = () => {
     if (myPc !== pc) return;
     const st = myPc.connectionState;
-    if (st === 'connected') { clearTimeout(retryTimer); retryTimer = 0; retry = 0; S.since = S.since || now(); setStatus(''); keepAwake(); }
+    if (st === 'connected') { stopRetry(); S.since = S.since || now(); setStatus(''); keepAwake(); }
     if (st === 'disconnected') rideOut(myPc);
-    if (st === 'failed' || st === 'closed') scheduleRetry();
+    if (st === 'failed' || st === 'closed') scheduleRetry(5000);
   };
+  let limit = 0;
   try {
     await myPc.setLocalDescription(await myPc.createOffer());
     // The PC is on the same Wi-Fi, so the phone's own local address is all it
@@ -166,7 +183,7 @@ async function connect() {
     if (myPc !== pc) return; // left, or connecting again, in the meantime
     // Without a limit, a request to a sleeping PC can hang for a minute.
     const req = offerReq = new AbortController();
-    setTimeout(() => req.abort(), OFFER_MS);
+    limit = setTimeout(() => req.abort(), OFFER_MS);
     const r = await fetch('/offer', {
       method: 'POST', signal: req.signal,
       headers: { 'Content-Type': 'application/json', 'X-Pair-Key': pairKey, 'X-Screen': cfg.screen ? 'on' : 'off' },
@@ -175,18 +192,22 @@ async function connect() {
     const problem = r.ok ? '' : (await r.text()).trim();
     if (myPc !== pc) return;
     if (r.status === 401) { pairKey = ''; store.set('key', ''); teardown(); return needPairing(problem === 'pairing expired'); } // the PC forgot this phone, or 14 days are over
-    if (problem) { setStatus('Your PC says: ' + problem); scheduleRetry(); return; }
+    if (problem) { setStatus(noH264 ? "This browser can't play the PC's picture (H.264 video). Try another browser." : 'Your PC says: ' + problem); scheduleRetry(5000); return; }
     sessionId = r.headers.get('X-Session') || '';
     // The PC was restarted with a newer phone app: load it.
     const build = r.headers.get('X-Build');
     if (build && appBuild && build !== appBuild) { teardown(true); location.reload(); return; }
     appBuild = appBuild || build;
     await myPc.setRemoteDescription(await r.json());
-    // Normally this takes well under a second. The PC gives up without a word.
-    setTimeout(() => { if (myPc === pc && ['new', 'connecting'].includes(myPc.connectionState)) scheduleRetry(); }, 6000);
+    // The PC answered, but nothing gets through. Normally this takes well under a
+    // second, and the browser itself takes half a minute to say so.
+    if (myPc === pc) joinTimer = setTimeout(() => {
+      if (!['new', 'connecting'].includes(myPc.connectionState)) return;
+      setStatus("Your PC answers, but the connection is blocked. Allow Fingertip in the PC's firewall."); scheduleRetry();
+    }, 6000);
   } catch (err) {
     if (myPc === pc) { setStatus("Can't reach your PC. Is Fingertip running, and are you on the same Wi-Fi?"); scheduleRetry(); }
-  }
+  } finally { clearTimeout(limit); }
 }
 
 // rideOut waits for a connection that went quiet, usually a short gap in the
@@ -206,19 +227,35 @@ async function rideOut(myPc) {
   }
 }
 
-function scheduleRetry() {
-  clearTimeout(retryTimer); retryTimer = 0;
-  if (document.hidden) return;
-  const wait = Math.min(5000, 250 * 2 ** retry++);
+function stopRetry() { clearTimeout(retryTimer); retryTimer = 0; }
+function scheduleRetry(most = 2000) {
+  if (retryTimer || document.hidden) return; // one lost connection is reported in several ways
+  const wait = Math.min(most, 250 * 2 ** retry++);
   if (!statusText) setStatus('Reconnecting…');
   retryTimer = setTimeout(connect, wait);
+}
+// The Wi-Fi is back: don't sit out the wait, or a request sent into the old network.
+addEventListener('online', () => {
+  const st = pc && pc.connectionState;
+  if (document.hidden || st === 'connected' || st === 'disconnected') return; // rideOut is on that one
+  if (pc || retryTimer) { retry = 0; connect(); }
+});
+
+// Another device connected to the PC. Don't reconnect by itself: the two would
+// take the PC from each other forever. A tap (see surface.onclick) takes it back.
+let takenOver = false;
+function onTaken() {
+  stopRetry(); resetTouch(); teardown();
+  takenOver = true; takeBack = false; warnText = ''; tapStart.hidden = true; showStatsBox(false);
+  setStatus('Another device is using your PC. Tap to connect here.');
+  if (wakeLock) wakeLock.release().catch(() => {});
 }
 
 // teardown closes the connection. leaving=true means the app is going to the
 // background: tell the PC to stop capturing right away, by the data channel
 // and, in case iOS freezes the page before that gets out, by a beacon.
 function teardown(leaving = false) {
-  clearInterval(pingTimer); clearInterval(statsTimer);
+  clearInterval(pingTimer); clearInterval(statsTimer); clearTimeout(joinTimer);
   if (dc && dc.readyState === 'open') { try { dc.send('{"t":"release"}'); if (leaving) dc.send('{"t":"bye"}'); } catch {} }
   if (leaving && pc && sessionId && navigator.sendBeacon) {
     try { navigator.sendBeacon('/bye', JSON.stringify({ k: pairKey, s: sessionId })); } catch {}
@@ -237,7 +274,7 @@ function ping() {
   const t0 = now(), m = { t: 'ping', t0 };
   if (!isOpen()) return;
   S.pings.push(t0);
-  if (ptrDc && ptrDc.readyState === 'open') ptrDc.send(JSON.stringify(m)); else send(m);
+  if (ptrDc && ptrDc.readyState === 'open') put(ptrDc, m); else send(m);
 }
 // The longest ping since last asked. On a link that just filled up the answers
 // are what's late, so two or more still missing count with their age (one alone
@@ -260,13 +297,11 @@ async function keepAwake() {
 // While the phone is locked or the app is in the background nothing runs: no
 // connection, no pings, no timers, and the PC stops capturing. Coming back
 // connects again at once.
-function leave() { clearTimeout(retryTimer); retryTimer = 0; teardown(true); warnText = ''; statsEl.hidden = true; }
+function leave() { stopRetry(); resetTouch(); teardown(true); warnText = ''; statsEl.hidden = true; }
 function comeBack() { if (!document.hidden && !pc) { retry = 0; connect(); } }
 document.addEventListener('visibilitychange', () => (document.hidden ? leave() : comeBack()));
 addEventListener('pagehide', leave);
 addEventListener('pageshow', comeBack);
-// Wi-Fi is back while waiting for the next try: try now.
-addEventListener('online', () => { if (retryTimer && !document.hidden) { retry = 0; connect(); } });
 
 // ---------- connection quality + stats ----------
 // Once a second the phone tells the PC what it actually received. The PC uses
@@ -279,16 +314,18 @@ function shownFrame() {
   try { return pc.getReceivers()[0].getSynchronizationSources()[0]?.rtpTimestamp || 0; } catch { return 0; }
 }
 async function report() {
-  if (!pc || pc.connectionState !== 'connected') { warnText = ''; renderStatus(); showStatsBox(false); return; }
+  if (!isOpen() || pc.connectionState !== 'connected') { warnText = ''; renderStatus(); showStatsBox(false); return; }
+  if (now() - S.since > 10000) retry = 0; // it lasts (no picture may come: screen off)
   if (!cfg.screen) { warnWeak(worstRtt() > 80); prevStats = null; renderStatus(); showStatsBox(false); return; } // no picture to measure
-  const myPc = pc, stats = await myPc.getStats();
-  if (myPc !== pc || !cfg.screen) return; // left, reconnected or screen off meanwhile
+  const myPc = pc, stats = await myPc.getStats().catch(() => null); // fails if it's just closing
+  if (!stats || myPc !== pc || !isOpen() || !cfg.screen) return; // left, reconnected or screen off meanwhile
   let inb = null, pair = null;
   stats.forEach((s) => {
     if (s.type === 'inbound-rtp' && s.kind === 'video') inb = s;
     if (s.type === 'candidate-pair' && (s.nominated || s.selected) && s.state === 'succeeded') pair = s;
   });
   if (!inb) return;
+  if (inb.framesDecoded) retry = 0; // it works. Just connecting isn't enough: a locked PC connects, then hangs up, again and again
   const p = prevStats; prevStats = inb;
   if (!p) return;
   const dt = (inb.timestamp - p.timestamp) / 1000;
@@ -357,12 +394,13 @@ const btnFit = $('btnFit');
 const EDGE_SNAP = 6; // points: a touch this close to (or past) the picture's edge hits the PC's edge pixel
 const view = {
   z: 1, px: 0, py: 0, cw: 0, ch: 0,
+  W: 0, H: 0,                 // the page's size at the last layout
   ax: 0, ay: 0, aw: 1, ah: 1, // the safe area the picture lives in
   shown: '',                  // the transform on screen now
   kb: 0,                      // height the phone's keyboard and the Keys bar cover
   layout() {
     const vw = video.videoWidth || 16, vh = video.videoHeight || 9;
-    const W = innerWidth, H = innerHeight, ins = safeInsets();
+    const W = this.W = innerWidth, H = this.H = innerHeight, ins = safeInsets();
     this.ax = ins.l; this.ay = ins.t; this.aw = Math.max(1, W - ins.l - ins.r); this.ah = Math.max(1, H - ins.t - ins.b);
     const s = Math.min(this.aw / vw, this.ah / vh);
     this.cw = vw * s; this.ch = vh * s;
@@ -373,7 +411,7 @@ const view = {
   // the PC's edges reachable inside it.
   clamp() {
     const w = this.cw * this.z, h = this.ch * this.z;
-    const ah = this.kb ? Math.max(60, innerHeight - this.ay - this.kb) : this.ah; // what the keyboard leaves
+    const ah = this.kb ? Math.max(60, this.H - this.ay - this.kb) : this.ah; // what the keyboard leaves
     this.px = w <= this.aw ? this.ax + (this.aw - w) / 2 : Math.min(this.ax, Math.max(this.ax + this.aw - w, this.px));
     this.py = h <= ah ? this.ay + (ah - h) / 2 : Math.min(this.ay, Math.max(this.ay + ah - h, this.py));
   },
@@ -412,7 +450,7 @@ const view = {
   },
   follow(x, y) {
     if (!this.wants || gesture.pinching || (cfg.mode === 'touch' && gesture.kind)) return;
-    const W = innerWidth, H = innerHeight - this.kb;
+    const W = this.W, H = this.H - this.kb; // asking the browser here would make it redo the layout
     const X = this.px + this.z * x * this.cw, Y = this.py + this.z * y * this.ch;
     const mx = W * 0.22, my = H * 0.22;
     if (X < mx) this.px += mx - X; else if (X > W - mx) this.px -= X - (W - mx);
@@ -438,7 +476,10 @@ tapStart.onclick = startVideo;
 video.addEventListener('playing', () => { tapStart.hidden = true; });
 video.addEventListener('loadedmetadata', () => view.layout());
 video.addEventListener('resize', () => view.layout());
-addEventListener('resize', () => view.layout());
+addEventListener('resize', () => {
+  view.layout();
+  for (const ms of [100, 500]) setTimeout(() => view.layout(), ms); // right after a rotation iOS may still give the old size
+});
 
 // ---------- pointer output ----------
 // The first move in a screen frame goes out at once. Any more in the same frame
@@ -447,11 +488,12 @@ addEventListener('resize', () => view.layout());
 // can't hold the pointer up. The last one is repeated in case it was the lost one.
 const out = {
   mx: 0, my: 0, wx: 0, wy: 0, raf: 0,
-  n: 0, acts: 0, tx: 0, ty: 0, tu: 0, tw: 0, again: 0, // messages, clicks and keys, totals, repeat timer
-  at: null, // where a finger drags in Touch mode, 0..1
-  move(dx, dy) { this.at = null; this.mx += dx; this.my += dy; this.kick(); },
+  n: 0, sure: 0, acts: 0, tx: 0, ty: 0, tu: 0, tw: 0, again: 0, // messages, last one sent surely, clicks and keys, totals, repeat timer
+  at: null, puts: 0, fresh: false, // where Touch mode put the pointer: [x, y, count]
+  move(dx, dy) { if (!this.fresh) this.at = null; this.mx += dx; this.my += dy; this.kick(); },
+  // put the pointer at a screen point (Touch mode). The count tells the PC a new one from a repeat.
+  put(x, y) { const r = (v) => Math.round(v * 1e5) / 1e5, [nx, ny] = view.toPC(x, y); this.at = [r(nx), r(ny), ++this.puts]; this.fresh = true; this.kick(); },
   wheel(dx, dy) { this.wx += dx; this.wy += dy; this.kick(); },
-  point(x, y) { this.at = view.toPC(x, y); this.fresh = true; this.kick(); },
   kick() {
     if (this.raf) return;
     this.flush();
@@ -470,55 +512,82 @@ const out = {
   totals() { return { t: 'p', n: this.n, c: this.acts, x: this.tx, y: this.ty, u: this.tu, w: this.tw, a: this.at || undefined }; },
   post() {
     if (!ptrDc || ptrDc.readyState !== 'open') return send(this.totals());
-    if (ptrDc.bufferedAmount < 400) ptrDc.send(JSON.stringify(this.totals())); // a stalled link: skip, don't pile up
+    if (ptrDc.bufferedAmount < 400) put(ptrDc, this.totals()); // a stalled link: skip, don't pile up
   },
   repeat(times) {
     clearTimeout(this.again);
     if (times) this.again = setTimeout(() => { this.post(); this.repeat(times - 1); }, 40);
   },
-  // Surely there before what comes next, so there's nothing left to repeat.
-  settle() { this.flush(); clearTimeout(this.again); if (this.n) send(this.totals()); this.at = null; },
-  reset() { clearTimeout(this.again); this.at = null; this.fresh = false; this.n = this.acts = this.tx = this.ty = this.tu = this.tw = 0; },
+  // Surely there before what comes next.
+  settle() { this.flush(); if (this.n > this.sure && send(this.totals())) this.sure = this.n; },
+  reset() { clearTimeout(this.again); this.at = null; this.fresh = false; this.n = this.puts = this.sure = this.acts = this.tx = this.ty = this.tu = this.tw = 0; },
 };
 // Ctrl, Alt, Shift or Win armed on the Keys bar are held during the click or drag.
 let clickMods = [];
 function button(b, d) {
+  if (d) endWord();
   if (d && mods.size) { clickMods = modList(); clickMods.forEach((vk) => send({ t: 'key', vk, d: true })); }
   out.settle(); send({ t: 'btn', b, d }); // press and let go where the pointer ended up
   if (!d && clickMods.length) { clickMods.forEach((vk) => send({ t: 'key', vk, d: false })); clickMods = []; clearMods(); }
 }
 function click(b) { button(b, true); button(b, false); }
-function absAt(x, y) { out.settle(); const [nx, ny] = view.toPC(x, y); send({ t: 'abs', x: nx, y: ny }); }
 
 // ---------- gestures ----------
-const TAP_MS = 250, TAP_SLOP = 8, HOLD_MS = 450;
+const TAP_MS = 350, TAP_SLOP = 8, HOLD_MS = 450;
+const AGAIN_MS = 350, AGAIN_PT = 14; // Touch mode: a second tap this soon and close is a double-click
 const gesture = {
   kind: null,        // 'one' | 'two' | 'three' | 'done' (ignore until all fingers lift)
   pinching: false,
 };
 let g = {};          // per-gesture scratch
+let lastTap = { t: -1e9, x: 0, y: 0 }; // Touch mode
 let momentum = 0;
 
-function pts(e) { return Array.from(e.touches).map((t) => ({ x: t.clientX, y: t.clientY })); }
+// Only fingers on the picture count (targetTouches), not one resting on a button.
+// when: the time the finger did it, which a busy phone may only tell us later.
+function when(e) { const n = performance.now(); return Math.abs(n - e.timeStamp) < 2000 ? e.timeStamp : n; }
+// Speed from several events: a single one is too jumpy (they come unevenly).
+function smooth(old, now, dt, ms) { return old + (now - old) * (1 - Math.exp(-dt / ms)); }
+// The travel it took to tell a move from a tap isn't lost: it's added over the next
+// 12 points or so, so the pointer goes as far as the finger did, without a jump.
+function giveBack(g, dx, dy) {
+  const k = Math.min(1, Math.hypot(dx, dy) / 12), x = g.rx * k, y = g.ry * k;
+  g.rx -= x; g.ry -= y;
+  return [dx + x, dy + y];
+}
+// Slow is finer than the finger, fast goes further. v: points per ms.
+function pointerGain(v) {
+  const k = v < 0.15 ? 0.7 + 0.3 * Math.max(0, v - 0.03) / 0.12 : 1 + 1.6 * Math.min(2.5, v - 0.15);
+  return (cfg.sens * k) / Math.sqrt(view.z);
+}
+function pts(e) { return Array.from(e.targetTouches).map((t) => ({ x: t.clientX, y: t.clientY })); }
 const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+
+function letGo() { clearTimeout(g.hold); if (g.dragging) { g.dragging = false; button('l', false); } }
+// resetTouch forgets the touch in progress: its end may never arrive here.
+function resetTouch() {
+  letGo(); cancelAnimationFrame(momentum); momentum = 0;
+  gesture.kind = null; gesture.pinching = false; zg = null;
+}
 
 // ---------- Zoom mode: magnify the picture on the phone only ----------
 // Nothing is sent to the PC: one finger pans, two fingers pinch-zoom (and pan),
 // double-tap toggles between fit and 2.5×.
 let zoomMode = false, zg = null, lastViewTap = { t: 0, x: 0, y: 0 };
 function setZoomMode(on) {
+  resetTouch();
   zoomMode = on; view.askCursor();
-  $('btnZoom').classList.toggle('on', on);
+  mark($('btnZoom'), on);
   flash(on ? 'Zoom mode: pinch, drag to look around. Your PC is not touched.' : 'Zoom mode off: touches control the PC again');
 }
 function zoomTouch(type, e) {
-  const p = pts(e), t = performance.now();
+  const p = pts(e), t = when(e);
   if (type === 'start') {
     if (p.length >= 2) {
       const m = mid(p[0], p[1]);
       zg = { two: true, d0: dist(p[0], p[1]), m0: m, z0: view.z, px0: view.px, py0: view.py };
-    } else if (!zg || !zg.two) zg = { two: false, lx: p[0].x, ly: p[0].y, x0: p[0].x, y0: p[0].y, t0: t, moved: false };
+    } else zg = { two: false, lx: p[0].x, ly: p[0].y, x0: p[0].x, y0: p[0].y, t0: t, moved: false };
   } else if (type === 'move' && zg) {
     if (zg.two && p.length >= 2) {
       const m = mid(p[0], p[1]);
@@ -529,7 +598,7 @@ function zoomTouch(type, e) {
       if (Math.hypot(p[0].x - zg.x0, p[0].y - zg.y0) > TAP_SLOP) zg.moved = true;
       view.clamp(); view.apply();
     }
-  } else if (type === 'end' && e.touches.length === 0 && zg) {
+  } else if (type === 'end' && e.targetTouches.length === 0 && zg) {
     if (!zg.two && !zg.moved && t - zg.t0 < TAP_MS) { // double-tap: zoom in there, or back to fit
       if (t - lastViewTap.t < 320 && Math.hypot(zg.x0 - lastViewTap.x, zg.y0 - lastViewTap.y) < 40) {
         if (view.z > 1.05) view.reset();
@@ -541,8 +610,13 @@ function zoomTouch(type, e) {
   }
 }
 
+let takeBack = false; // this touch began on "Tap to connect here"; one from before must not count
+surface.onclick = () => { if (takenOver) { retry = 0; connect(); } }; // with a mouse
 surface.addEventListener('touchstart', (e) => {
   e.preventDefault();
+  if (takenOver) { takeBack = true; return; } // when it's lifted, so that the touch does nothing else
+  if (retryTimer && retry > 1) connect(); // waiting between tries: a touch means now
+  const gliding = momentum !== 0; // this touch stops the scrolling, so it's not a tap
   cancelAnimationFrame(momentum); momentum = 0;
   if (!$('keys').hidden && !kbdOpen) { // back on the screen: close the Keys bar
     showKeys(false);
@@ -550,113 +624,138 @@ surface.addEventListener('touchstart', (e) => {
   }
   if (!$('volume').hidden) showVolume(false);
   if (zoomMode) return zoomTouch('start', e);
-  const p = pts(e), t = performance.now();
-  if (p.length === 1 && !gesture.kind) {
+  const p = pts(e), t = when(e), was = gesture.kind;
+  if (p.length === 1) {
+    letGo();
     gesture.kind = 'one';
-    g = { t0: t, x0: p[0].x, y0: p[0].y, lx: p[0].x, ly: p[0].y, lt: t, moved: false, dragging: false };
+    g = { t0: t, x0: p[0].x, y0: p[0].y, lx: p[0].x, ly: p[0].y, lt: t, v: 0, rx: 0, ry: 0, moved: false, dragging: false, quiet: gliding };
     const mine = g;
     g.hold = setTimeout(() => {
       if (g !== mine || g.moved || gesture.kind !== 'one') return;
-      if (cfg.mode === 'touch') { absAt(g.x0, g.y0); click('r'); gesture.kind = 'done'; } // hold = right-click
+      if (cfg.mode === 'touch') { out.put(g.x0, g.y0); click('r'); gesture.kind = 'done'; } // hold = right-click
+      else if (Math.hypot(g.lx - g.x0, g.ly - g.y0) > 5) startMove(); // moving slowly, not holding
       else { g.dragging = true; button('l', true); flash('Dragging: lift to drop'); } // hold = grab
     }, HOLD_MS);
-  } else if (p.length === 2 && (gesture.kind === 'one' || !gesture.kind)) {
-    if (gesture.kind === 'one') { clearTimeout(g.hold); if (g.dragging) button('l', false); }
-    gesture.kind = 'two';
+  } else if (p.length === 2 && was !== 'three' && was !== 'done') {
+    letGo();
+    const again = was === 'two' ? g : {}; // one finger lifted and came back: go on from where it is now
     const m = mid(p[0], p[1]);
-    g = { t0: t, d0: dist(p[0], p[1]), m0: m, lm: m, lt: t, moved: false, mode: null,
-      z0: view.z, px0: view.px, py0: view.py, vx: 0, vy: 0 };
-  } else if (p.length === 3) {
-    clearTimeout(g.hold);
-    if (gesture.kind === 'one' && g.dragging) button('l', false); // two fingers landed at once during a drag
-    gesture.kind = 'three';
+    g = { t0: t, d0: dist(p[0], p[1]), m0: m, lm: m, lt: t, mode: again.mode || null, axis: again.axis || '',
+      quiet: gliding || (!!was && (g.moved || g.quiet)), // not a tap
+      z0: view.z, px0: view.px, py0: view.py, vx: 0, vy: 0, rx: 0, ry: 0 };
+    gesture.kind = 'two';
+  } else if (p.length >= 3 && was !== 'three' && was !== 'done') { // fingers can land together
+    letGo();
+    gesture.kind = was && (g.moved || g.mode) ? 'done' : 'three'; // one more finger while scrolling isn't a tap
     g = { t0: t };
   }
 }, { passive: false });
 
+function startMove() { g.moved = true; clearTimeout(g.hold); g.rx = g.lx - g.x0; g.ry = g.ly - g.y0; }
+
 surface.addEventListener('touchmove', (e) => {
   e.preventDefault();
   if (zoomMode) return zoomTouch('move', e);
-  const p = pts(e), t = performance.now();
+  const p = pts(e), t = when(e);
   if (gesture.kind === 'one' && p.length === 1) {
     const dx = p[0].x - g.lx, dy = p[0].y - g.ly, dt = Math.max(1, t - g.lt);
-    if (!g.moved && Math.hypot(p[0].x - g.x0, p[0].y - g.y0) > TAP_SLOP) { g.moved = true; clearTimeout(g.hold); }
+    g.v = smooth(g.v, Math.hypot(dx, dy) / dt, dt, 25);
+    // Once it's grabbed there's no tap to mistake it for: react sooner.
+    if (!g.moved && Math.hypot(p[0].x - g.x0, p[0].y - g.y0) > (g.dragging ? 3 : TAP_SLOP)) startMove();
     g.lx = p[0].x; g.ly = p[0].y; g.lt = t;
     if (!g.moved) return;
     if (cfg.mode === 'trackpad') {
-      const speed = Math.hypot(dx, dy) / dt; // points per ms
-      const gain = (cfg.sens * (1 + 1.6 * Math.min(2.5, Math.max(0, speed - 0.15)))) / Math.sqrt(view.z);
-      out.move(dx * gain, dy * gain);
+      const k = pointerGain(g.v), [x, y] = giveBack(g, dx, dy);
+      out.move(x * k, y * k);
     } else {
-      if (!g.dragging) { g.dragging = true; absAt(g.x0, g.y0); button('l', true); }
-      out.point(p[0].x, p[0].y);
+      if (!g.dragging) { g.dragging = true; out.put(g.x0, g.y0); button('l', true); }
+      out.put(p[0].x, p[0].y);
     }
   } else if (gesture.kind === 'two' && p.length === 2) {
-    const m = mid(p[0], p[1]), d = dist(p[0], p[1]);
+    const m = mid(p[0], p[1]), d = dist(p[0], p[1]), dt = Math.max(1, t - g.lt);
+    const dx = m.x - g.lm.x, dy = m.y - g.lm.y;
     if (!g.mode) { // fingers spreading/closing = zoom the phone view; moving together = scroll the PC
-      const spread = Math.abs(d - g.d0), travel = Math.hypot(m.x - g.m0.x, m.y - g.m0.y);
-      if (spread > 16 && spread > travel * 0.8) g.mode = 'pinch';
-      else if (travel > 14 && spread < travel * 0.5) g.mode = 'scroll';
+      const tx = m.x - g.m0.x, ty = m.y - g.m0.y, spread = Math.abs(d - g.d0), travel = Math.hypot(tx, ty);
+      if (spread > 16 && spread > travel * 0.8) { // from here on, so the picture doesn't jump
+        g.mode = 'pinch'; g.d0 = d; g.m0 = m; g.z0 = view.z; g.px0 = view.px; g.py0 = view.py;
+      } else if (travel > 14 && spread <= travel * 0.8) {
+        g.mode = 'scroll'; g.rx = g.lm.x - g.m0.x; g.ry = g.lm.y - g.m0.y;
+        g.axis = Math.abs(ty) > 2 * Math.abs(tx) ? 'y' : Math.abs(tx) > 2 * Math.abs(ty) ? 'x' : '';
+        if (cfg.mode === 'touch') out.put(g.m0.x, g.m0.y); // scroll what's under the fingers
+      }
     }
-    if (g.mode) g.moved = true;
     if (g.mode === 'pinch') {
       if (!cfg.screen) return; // no picture to zoom
       gesture.pinching = true;
       view.pinch(g.z0, g.px0, g.py0, g.m0.x, g.m0.y, m.x, m.y, d / g.d0);
     } else if (g.mode === 'scroll') {
-      const dx = m.x - g.lm.x, dy = m.y - g.lm.y, dt = Math.max(1, t - g.lt);
-      const k = 3 * cfg.scroll;
-      out.wheel(-dx * k, dy * k); // natural scrolling: content follows the fingers
-      g.vx = 0.7 * g.vx + 0.3 * (dx / dt); g.vy = 0.7 * g.vy + 0.3 * (dy / dt);
+      g.vx = smooth(g.vx, dx / dt, dt, 30); g.vy = smooth(g.vy, dy / dt, dt, 30);
+      // Straight up and down stays straight, until the fingers clearly turn.
+      const vx = Math.abs(g.vx), vy = Math.abs(g.vy);
+      if ((g.axis === 'y' && vx > vy && vx > 0.1) || (g.axis === 'x' && vy > vx && vy > 0.1)) g.axis = '';
+      scrollBy(...giveBack(g, dx, dy), g.axis);
     }
     g.lm = m; g.lt = t;
   }
 }, { passive: false });
 
+// Natural scrolling: the content follows the fingers.
+function scrollBy(dx, dy, axis) {
+  const k = (3 * cfg.scroll) / Math.sqrt(view.z);
+  out.wheel(axis === 'y' ? 0 : -dx * k, axis === 'x' ? 0 : dy * k);
+}
+
 function onEnd(e) {
   e.preventDefault();
+  if (takenOver) { if (takeBack && e.targetTouches.length === 0) surface.onclick(); return; }
   if (zoomMode) return zoomTouch('end', e);
-  const t = performance.now();
-  if (e.touches.length > 0) return; // wait until every finger is up
-  const kind = gesture.kind;
+  const t = when(e);
+  if (e.targetTouches.length > 0) { if (gesture.kind === 'two') g.up = t; return; } // wait until every finger is up
+  const kind = gesture.kind, touch = cfg.mode === 'touch';
   gesture.kind = null; gesture.pinching = false;
   if (kind === 'one') {
+    if (g.dragging) return letGo();
     clearTimeout(g.hold);
-    if (g.dragging) { button('l', false); return; }
-    if (!g.moved && t - g.t0 < (cfg.mode === 'touch' ? HOLD_MS : TAP_MS)) {
-      if (cfg.mode === 'touch') absAt(g.x0, g.y0);
-      click('l');
+    if (g.moved || g.quiet || t - g.t0 >= (touch ? HOLD_MS : TAP_MS)) return;
+    if (touch) {
+      // Fingers never hit the same spot twice, and Windows wants a double-click within
+      // a few pixels: the second tap clicks where the first one did.
+      if (t - lastTap.t < AGAIN_MS && dist(lastTap, { x: g.x0, y: g.y0 }) < AGAIN_PT) lastTap.t = t;
+      else lastTap = { t, x: g.x0, y: g.y0 };
+      out.put(lastTap.x, lastTap.y);
     }
+    click('l');
   } else if (kind === 'two') {
-    if (!g.moved && t - g.t0 < 350) click('r');
-    else if (g.mode === 'scroll') glide(g.vx, g.vy);
+    if (g.mode === 'scroll') { if ((g.up || t) - g.lt < 60) glide(g.vx, g.vy, g.axis); } // stopped first, then lifted: stay there
+    else if (!g.mode && !g.quiet && t - g.t0 < 350) {
+      if (touch) out.put(g.m0.x, g.m0.y);
+      click('r');
+    }
   } else if (kind === 'three') {
     if (t - g.t0 < 400) toggleKeyboard();
   }
 }
 // iOS cancels a touch when one of its own edge swipes (home bar, Control Centre)
-// takes over. That must never count as a tap: just let go of anything held.
+// takes over. That must never count as a tap: just let go of anything held, and
+// ignore the fingers that are still down.
 function onCancel(e) {
-  e.preventDefault();
-  if (zoomMode) { zg = null; return; }
-  if (e.touches.length > 0) return;
-  const kind = gesture.kind;
-  gesture.kind = null; gesture.pinching = false;
-  if (kind === 'one') { clearTimeout(g.hold); if (g.dragging) button('l', false); }
+  e.preventDefault(); takeBack = false;
+  resetTouch();
+  if (e.targetTouches.length > 0) gesture.kind = 'done';
 }
 surface.addEventListener('touchend', onEnd, { passive: false });
 surface.addEventListener('touchcancel', onCancel, { passive: false });
 document.addEventListener('gesturestart', (e) => e.preventDefault()); // block page zoom (WebKit)
 
 // Momentum after a two-finger flick, like a real trackpad.
-function glide(vx, vy) {
+function glide(vx, vy, axis) {
+  if (axis === 'y') vx = 0; else if (axis === 'x') vy = 0;
   if (Math.hypot(vx, vy) < 0.25) return;
   let last = performance.now();
-  const k = 3 * cfg.scroll;
   const step = (t) => {
     const dt = Math.min(32, t - last); last = t;
     vx *= Math.pow(0.95, dt / 16); vy *= Math.pow(0.95, dt / 16);
-    out.wheel(-vx * dt * k, vy * dt * k);
+    scrollBy(vx * dt, vy * dt, axis);
     momentum = Math.hypot(vx, vy) > 0.02 ? requestAnimationFrame(step) : 0;
   };
   momentum = requestAnimationFrame(step);
@@ -671,40 +770,71 @@ kbd.value = SENTINEL;
 const mods = new Set(); // one-shot modifiers armed from the keys bar
 
 function modList() { return [...mods].map((m) => VK[m]); }
-function clearMods() { mods.clear(); document.querySelectorAll('#keys .mod').forEach((b) => b.classList.remove('armed')); }
+function clearMods() { if (mods.size) { mods.clear(); document.querySelectorAll('#keys .mod').forEach((b) => mark(b, false, 'armed')); } }
 function pressKey(vk) { send({ t: 'combo', mods: modList(), vk }); clearMods(); }
 function typeChars(s) {
   if (!s) return;
-  if (mods.size) { for (const ch of s) send({ t: 'combo', mods: modList(), s: ch }); clearMods(); }
-  else { // in parts: one message can't be larger than 64 KB
-    const chars = Array.from(s);
-    for (let i = 0; i < chars.length; i += 4000) send({ t: 'txt', s: chars.slice(i, i + 4000).join('') });
+  const chars = Array.from(s);
+  if (mods.size) { for (const ch of chars) send({ t: 'combo', mods: modList(), s: ch }); clearMods(); }
+  else for (let i = 0; i < chars.length; i += CHUNK) send({ t: 'txt', s: chars.slice(i, i + CHUNK).join('') });
+}
+
+// Android keyboards, and Japanese or Chinese ones, build a word up in the box
+// (composition) and may still change it. The box is left alone until the word is
+// done, and the PC gets only the difference each time.
+let composing = false, typed = SENTINEL; // typed: the box as the PC has it
+function resetBox() {
+  composing = false; typed = SENTINEL; kbd.value = SENTINEL;
+  if (kbdOpen) caretToEnd();
+}
+function caretToEnd() { kbd.setSelectionRange(kbd.value.length, kbd.value.length); }
+// endWord: something else happens on the PC (a click, a key), so later changes to
+// this word must not send Backspaces there.
+function endWord() { if (typed !== SENTINEL) resetBox(); }
+function syncBox() {
+  const had = Array.from(typed), has = Array.from(kbd.value); // whole characters: an emoji is one Backspace
+  let same = 0;
+  while (same < had.length && had[same] === has[same]) same++;
+  const add = has.slice(same).join(''), shortcut = mods.size > 0;
+  typed = kbd.value;
+  for (let i = same; i < had.length; i++) { // armed Ctrl/Alt... are for the new text, if there is any
+    if (add) send({ t: 'combo', mods: [], vk: VK.Backspace }); else pressKey(VK.Backspace);
   }
+  typeChars(add);
+  if (shortcut && (add || same < had.length)) resetBox(); // the PC didn't type it, so it's no part of a word
 }
 
 kbd.addEventListener('beforeinput', (e) => {
+  if (!e.cancelable) return; // it will be in the box: 'input' below sends it
+  if (composing && e.inputType !== 'insertLineBreak' && e.inputType !== 'insertParagraph') return;
   switch (e.inputType) {
     case 'insertText': e.preventDefault(); typeChars(e.data); break;
-    case 'insertLineBreak': case 'insertParagraph': e.preventDefault(); pressKey(VK.Enter); break;
+    case 'insertLineBreak': case 'insertParagraph': e.preventDefault(); endWord(); pressKey(VK.Enter); break;
     case 'deleteContentBackward': e.preventDefault(); pressKey(VK.Backspace); break;
     case 'deleteWordBackward': e.preventDefault(); send({ t: 'combo', mods: [VK.Ctrl], vk: VK.Backspace }); break;
     case 'insertFromPaste': e.preventDefault(); typeChars(e.dataTransfer ? e.dataTransfer.getData('text/plain') : e.data); break;
     // anything else (e.g. composition keyboards) is handled by the 'input' fallback below
   }
 });
-kbd.addEventListener('input', () => { // fallback: diff against the sentinel
-  const v = kbd.value;
-  if (v === SENTINEL) return;
-  if (v.startsWith(SENTINEL)) typeChars(v.slice(SENTINEL.length));
-  else if (v.length < SENTINEL.length) for (let i = 0; i < SENTINEL.length - v.length; i++) pressKey(VK.Backspace);
-  kbd.value = SENTINEL;
+kbd.addEventListener('compositionstart', () => { composing = true; });
+kbd.addEventListener('compositionupdate', () => { composing = true; });
+kbd.addEventListener('compositionend', () => { if (composing) { syncBox(); resetBox(); } });
+kbd.addEventListener('input', (e) => { // whatever 'beforeinput' didn't take
+  if (e.inputType === 'deleteCompositionText') return; // Safari empties the box just before putting in the final word
+  syncBox();
+  if (!composing) resetBox();
+});
+// Holding the space bar moves the caret. At the start, Backspace would do nothing.
+document.addEventListener('selectionchange', () => {
+  if (kbdOpen && !composing && kbd.selectionStart !== kbd.value.length) caretToEnd();
 });
 kbd.addEventListener('keydown', (e) => { // hardware keyboards: keys that don't produce text
+  if (e.keyCode === 229) return; // the phone's keyboard is using it, e.g. to pick a word
   const map = { ArrowLeft: VK.Left, ArrowRight: VK.Right, ArrowUp: VK.Up, ArrowDown: VK.Down, Escape: VK.Esc,
     Tab: VK.Tab, Delete: VK.Del, Home: VK.Home, End: VK.End, PageUp: VK.PgUp, PageDown: VK.PgDn };
   const vk = map[e.key];
   const hwMods = [e.ctrlKey && VK.Ctrl, e.altKey && VK.Alt, e.metaKey && VK.Ctrl, e.shiftKey && VK.Shift].filter(Boolean);
-  if (vk) { e.preventDefault(); send({ t: 'combo', mods: [...hwMods, ...modList()], vk }); clearMods(); }
+  if (vk) { e.preventDefault(); endWord(); send({ t: 'combo', mods: [...hwMods, ...modList()], vk }); clearMods(); }
   else if ((e.ctrlKey || e.metaKey || e.altKey) && e.key.length === 1) { // Cmd+C on an iPad keyboard = Ctrl+C
     e.preventDefault(); send({ t: 'combo', mods: hwMods, s: e.key.toLowerCase() });
   }
@@ -715,17 +845,15 @@ function toggleKeyboard() {
   if (kbdOpen) { kbd.blur(); return; }
   kbd.focus({ preventScroll: true });
 }
-kbd.addEventListener('focus', () => { kbdOpen = true; $('btnKbd').classList.add('on'); showKeys(true); });
-kbd.addEventListener('blur', () => { kbdOpen = false; $('btnKbd').classList.remove('on'); placeKeys(); bumpToolbar(); });
+kbd.addEventListener('focus', () => { kbdOpen = true; resetBox(); mark($('btnKbd'), true); showKeys(true); });
+kbd.addEventListener('blur', () => { kbdOpen = false; resetBox(); mark($('btnKbd'), false); placeKeys(); bumpToolbar(); });
 
-// Keep the extra-keys bar sitting just above the iOS keyboard.
+// Keep the extra-keys bar, and an open sheet, clear of the iOS keyboard.
 function placeKeys() {
-  const keys = $('keys'), vv = window.visualViewport;
-  if (kbdOpen && vv) {
-    const covered = innerHeight - vv.height - vv.offsetTop;
-    keys.style.bottom = Math.max(6, covered + 6) + 'px';
-    view.setKeyboard(covered > 80 ? Math.round(covered + keys.offsetHeight + 8) : 0); // no: a keyboard on a cable
-  } else { keys.style.bottom = ''; view.setKeyboard(0); }
+  const vv = window.visualViewport, covered = vv ? innerHeight - vv.height - vv.offsetTop : 0, keys = $('keys');
+  keys.style.bottom = kbdOpen && vv ? Math.max(6, covered + 6) + 'px' : '';
+  for (const el of [sheet, pasteSheet]) { el.style.top = vv ? vv.offsetTop + 'px' : ''; el.style.bottom = Math.max(0, covered) + 'px'; }
+  view.setKeyboard(kbdOpen && covered > 80 ? Math.round(covered + keys.offsetHeight + 8) : 0); // less: a keyboard on a cable
 }
 if (window.visualViewport) { visualViewport.addEventListener('resize', placeKeys); visualViewport.addEventListener('scroll', placeKeys); }
 
@@ -743,23 +871,26 @@ const KEY_BAR = [
   ['Desktop', () => send({ t: 'combo', mods: [VK.Win], s: 'd' })],
   ['Close app', () => send({ t: 'combo', mods: [VK.Alt], vk: VK.F4 })],
 ];
+const ARROWS = { '←': 'Left', '↑': 'Up', '↓': 'Down', '→': 'Right' };
 for (const [label, act, sep] of KEY_BAR) {
   const b = document.createElement('button');
-  b.textContent = label;
+  if (ARROWS[label]) b.innerHTML = `<svg class="i ${ARROWS[label].toLowerCase()}" aria-hidden="true"><use href="#i-arrow"/></svg>`; // one arrow, turned
+  else b.textContent = label;
   if (sep === true) b.classList.add('sep');
+  if (ARROWS[label]) b.setAttribute('aria-label', ARROWS[label]);
   if (act === 'mod') {
-    b.classList.add('mod');
-    b.onclick = () => { if (mods.has(label)) mods.delete(label); else mods.add(label); b.classList.toggle('armed', mods.has(label)); };
+    b.classList.add('mod'); mark(b, false, 'armed');
+    b.onclick = () => { if (mods.has(label)) mods.delete(label); else mods.add(label); mark(b, mods.has(label), 'armed'); };
   } else if (sep === 'hold') { // holding it down repeats, like a real key
     let timer = 0, held = false;
     const stop = () => { clearTimeout(timer); clearInterval(timer); };
     b.addEventListener('pointerdown', () => {
       stop(); held = false;
-      timer = setTimeout(() => { held = true; act(); timer = setInterval(act, 50); }, 400);
+      timer = setTimeout(() => { held = true; endWord(); act(); timer = setInterval(act, 50); }, 400);
     });
     for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) b.addEventListener(ev, stop);
-    b.onclick = () => { if (!held) act(); held = false; };
-  } else b.onclick = act;
+    b.onclick = () => { if (!held) { endWord(); act(); } held = false; };
+  } else b.onclick = () => { endWord(); act(); };
   // keep the iOS keyboard open while tapping the bar
   b.addEventListener('pointerdown', (e) => { if (kbdOpen) e.preventDefault(); });
   $('keys').appendChild(b);
@@ -784,9 +915,9 @@ function copyToPhone(text) {
   let ok = false;
   try {
     if (kbdOpen) { // copy through the focused keyboard box, so the keyboard stays up
-      kbd.value = text; kbd.setSelectionRange(0, text.length);
+      resetBox(); kbd.value = text; kbd.setSelectionRange(0, text.length);
       ok = document.execCommand('copy');
-      kbd.value = SENTINEL; kbd.setSelectionRange(SENTINEL.length, SENTINEL.length);
+      resetBox();
     } else {
       clipEl.textContent = text;
       const sel = getSelection(), r = document.createRange();
@@ -808,6 +939,7 @@ document.addEventListener('touchend', () => {
 // paste into.
 const pasteSheet = $('pasteSheet'), pasteBox = $('pasteBox');
 const CLIP_MAX = 200000; // characters; the PC drops anything longer
+const CHUNK = 4000; // characters in one message, well under the channel's limit
 let clipOutId = 0;
 async function openPaste() {
   try {
@@ -815,44 +947,61 @@ async function openPaste() {
     if (t) return sendClipToPC(t);
   } catch {}
   pasteBox.value = '';
-  pasteSheet.hidden = false;
-  pasteBox.focus();
+  openSheet(pasteSheet, pasteBox);
 }
-function closePaste() { pasteSheet.hidden = true; pasteBox.blur(); bumpToolbar(); }
+function closePaste() { pasteBox.blur(); closeSheet(pasteSheet); }
+// sendClipToPC: false means the text didn't go, so the sheet keeps it.
 function sendClipToPC(text) {
-  if (!text) return;
-  if (!isOpen()) return flash('Not sent: not connected to your PC');
+  if (!text) return true;
+  if (!isOpen()) { flash('Not sent: not connected to your PC'); return false; }
   const chars = Array.from(text); // whole characters, so a cut never lands inside an emoji
-  if (chars.length > CLIP_MAX) return flash('Not sent: too long');
-  const CH = 4000, n = Math.ceil(chars.length / CH), id = ++clipOutId, paste = $('pasteAuto').checked;
-  for (let i = 0; i < n; i++) send({ t: 'clip', id, i, n, s: chars.slice(i * CH, (i + 1) * CH).join(''), paste });
+  if (chars.length > CLIP_MAX) { flash('Not sent: too long'); return false; }
+  const n = Math.ceil(chars.length / CHUNK), id = ++clipOutId, paste = $('pasteAuto').checked;
+  for (let i = 0; i < n; i++) {
+    if (!send({ t: 'clip', id, i, n, s: chars.slice(i * CHUNK, (i + 1) * CHUNK).join(''), paste })) { flash('Not sent: try again'); return false; }
+  }
   flash(paste ? 'Pasted on PC' : 'Copied to PC clipboard');
+  return true;
 }
 pasteBox.addEventListener('paste', (e) => {
   const t = e.clipboardData && e.clipboardData.getData('text/plain');
-  if (!t) return; // let it land in the box; Send picks it up
-  e.preventDefault(); sendClipToPC(t); closePaste();
+  if (!t || !sendClipToPC(t)) return; // let it land in the box; Send picks it up
+  e.preventDefault(); closePaste();
 });
-$('pasteSend').onclick = () => { sendClipToPC(pasteBox.value); closePaste(); };
+$('pasteSend').onclick = () => { if (sendClipToPC(pasteBox.value)) closePaste(); };
 $('pasteCancel').onclick = closePaste;
 pasteSheet.addEventListener('click', (e) => { if (e.target === pasteSheet) closePaste(); });
 
 // ---------- toolbar + settings ----------
+// A sheet takes the focus and gives it back to the button that opened it.
+let opener = null;
+function openSheet(el, first) {
+  opener = document.activeElement === kbd ? null : document.activeElement;
+  el.hidden = false;
+  if (first) first.focus({ preventScroll: true });
+}
+function closeSheet(el) { el.hidden = true; if (opener) opener.focus({ preventScroll: true }); opener = null; bumpToolbar(); }
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || (sheet.hidden && pasteSheet.hidden)) return;
+  e.preventDefault(); e.stopPropagation(); // not for the PC
+  if (sheet.hidden) closePaste(); else closeSheet(sheet);
+}, true);
 function showKeys(on) {
   if (on && !$('volume').hidden) showVolume(false); // they share a place
   $('keys').hidden = !on;
-  $('btnKeys').classList.toggle('on', on);
+  mark($('btnKeys'), on);
   placeKeys();
   if (!on) bumpToolbar();
 }
 // The toolbar hides itself after a few idle seconds (••• brings it back).
 // It stays up while the Keys bar, the keyboard or Settings is open.
+function showToolbar(on) { $('toolbar').classList.toggle('hidden', !on); $('handle').setAttribute('aria-expanded', on); }
 const HIDE_MS = 4000;
 let hideTimer = 0;
 function bumpToolbar() {
   clearTimeout(hideTimer);
   hideTimer = setTimeout(() => {
-    if ($('keys').hidden && $('volume').hidden && !kbdOpen && sheet.hidden && pasteSheet.hidden) $('toolbar').classList.add('hidden');
+    if ($('keys').hidden && $('volume').hidden && !kbdOpen && sheet.hidden && pasteSheet.hidden && !$('toolbar').querySelector(':focus-visible')) showToolbar(false);
   }, HIDE_MS);
 }
 $('toolbar').addEventListener('pointerdown', bumpToolbar);
@@ -866,7 +1015,7 @@ const vol = $('vol');
 let volMuted = false, volTouched = -1e9, volRaf = 0, volPoll = 0;
 function showVolume(on) {
   $('volume').hidden = !on;
-  $('btnVol').classList.toggle('on', on);
+  mark($('btnVol'), on);
   clearInterval(volPoll);
   if (!on) return bumpToolbar();
   if (kbdOpen) kbd.blur();
@@ -883,8 +1032,7 @@ function volFromPC(m) {
 }
 function drawVolume() {
   $('volText').textContent = volMuted ? 'Muted' : vol.value + '%';
-  $('btnMute').classList.toggle('on', volMuted);
-  $('btnMute').setAttribute('aria-pressed', volMuted);
+  mark($('btnMute'), volMuted);
 }
 vol.oninput = () => {
   volTouched = performance.now(); volMuted = false;
@@ -899,9 +1047,9 @@ $('btnVol').onclick = () => showVolume($('volume').hidden);
 
 function setMode(m) {
   cfg.mode = m; store.set('mode', m); view.askCursor();
-  document.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === m));
+  document.querySelectorAll('[data-mode]').forEach((b) => mark(b, b.dataset.mode === m));
 }
-document.querySelectorAll('[data-mode]').forEach((b) => (b.onclick = () => setMode(b.dataset.mode)));
+document.querySelectorAll('[data-mode]').forEach((b) => (b.onclick = () => { setMode(b.dataset.mode); flash(b.getAttribute('aria-label')); }));
 $('btnKbd').addEventListener('pointerdown', (e) => { if (kbdOpen) e.preventDefault(); });
 $('btnKbd').onclick = toggleKeyboard;
 $('btnKeys').onclick = () => { if (!$('keys').hidden) clearMods(); showKeys($('keys').hidden); };
@@ -910,8 +1058,7 @@ btnFit.onclick = () => view.reset();
 // Wi-Fi and the PC to themselves. Remembered, like the touch mode.
 function setScreen(on) {
   cfg.screen = on; store.set('screen', on);
-  $('btnScreen').classList.toggle('on', on);
-  $('btnScreen').setAttribute('aria-pressed', on);
+  mark($('btnScreen'), on);
   $('btnZoom').hidden = !on; $('screenOff').hidden = on;
   video.style.visibility = on ? '' : 'hidden';
   send({ t: 'screen', d: on });
@@ -920,20 +1067,18 @@ function setScreen(on) {
   tapStart.hidden = true; warnText = ''; showStatsBox(false); renderStatus();
   view.reset();
 }
-$('btnScreen').onclick = () => setScreen(!cfg.screen);
+$('btnScreen').onclick = () => { setScreen(!cfg.screen); if (cfg.screen) flash('Screen on'); };
 $('btnZoom').onclick = () => setZoomMode(!zoomMode);
 // Park the ••• handle in the black bar beside the picture (landscape) so it
 // doesn't cover the PC's system tray and clock in the bottom-right corner.
 function placeHandle() {
   const hd = $('handle'), W = innerWidth, H = innerHeight;
   const rightGap = W - (view.ax + (view.aw + view.cw) / 2); // black bar right of the fitted picture
-  hd.style.right = hd.style.bottom = '';
-  if (rightGap >= hd.offsetWidth + 8) {
-    hd.style.right = Math.max(4, (rightGap - hd.offsetWidth) / 2) + 'px';
-    hd.style.bottom = Math.round(H * 0.18) + 'px'; // below the notch, clear of the rounded corner
-  }
+  const w = hd.offsetWidth, beside = rightGap >= w + 8;
+  hd.style.right = beside ? Math.max(4, (rightGap - w) / 2) + 'px' : '';
+  hd.style.bottom = beside ? Math.round(H * 0.18) + 'px' : ''; // below the notch, clear of the rounded corner
 }
-$('handle').onclick = () => { if (!$('toolbar').classList.toggle('hidden')) bumpToolbar(); };
+$('handle').onclick = () => { const on = $('toolbar').classList.contains('hidden'); showToolbar(on); if (on) bumpToolbar(); };
 
 const sheet = $('sheet');
 // How to add the page to the Home Screen in the browser it's open in. All iPhone
@@ -950,14 +1095,14 @@ $('btnSettings').onclick = () => {
   const a2 = $('a2hs');
   a2.hidden = !!navigator.standalone || matchMedia('(display-mode: standalone)').matches;
   a2.innerHTML = 'Tip: ' + homeScreenSteps() + ' to open Fingertip full screen, like an app.';
-  sheet.hidden = false;
+  openSheet(sheet, kbdOpen ? null : sheet.firstElementChild); // an open keyboard stays open
 };
 $('sens').oninput = (e) => { cfg.sens = +e.target.value; store.set('sens', cfg.sens); };
 $('scroll').oninput = (e) => { cfg.scroll = +e.target.value; store.set('scroll', cfg.scroll); };
 $('showStats').onchange = (e) => { cfg.stats = e.target.checked; store.set('stats', cfg.stats); if (!cfg.stats) showStatsBox(false); }; // report() shows it
-$('btnReconnect').onclick = () => { sheet.hidden = true; retry = 0; connect(); bumpToolbar(); };
-$('btnClose').onclick = () => { sheet.hidden = true; bumpToolbar(); };
-sheet.addEventListener('click', (e) => { if (e.target === sheet) { sheet.hidden = true; bumpToolbar(); } });
+$('btnReconnect').onclick = () => { closeSheet(sheet); retry = 0; connect(); };
+$('btnClose').onclick = () => closeSheet(sheet);
+sheet.addEventListener('click', (e) => { if (e.target === sheet) closeSheet(sheet); });
 
 setMode(cfg.mode);
 setScreen(cfg.screen);

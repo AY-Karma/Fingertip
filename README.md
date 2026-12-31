@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/logo.svg" width="96" alt="Fingertip logo: a fingertip pressing a screen">
+  <img src="docs/assets/logo.svg" width="96" alt="Fingertip logo: a fingertip and its touch ripple">
 </p>
 
 <h1 align="center">Fingertip</h1>
@@ -107,7 +107,7 @@ This needs the `fingertip` command from the first setup section above, and isn't
 >
 > **You decide which phones connect**
 > - The QR code and the link hold no secret. A new phone can only connect after someone at the PC clicks **Yes**. Only allow a phone that's yours and shows the same code.
-> - Each phone gets its own key, which doesn't expire. The PC doesn't ask again for a phone it has allowed.
+> - Each phone gets its own key, which works for 14 days. Then your PC asks again.
 > - Lost your phone? Run `fingertip -new-token`. It unpairs every phone.
 >
 > **Your network**
@@ -154,9 +154,13 @@ Open a section below to see how it works.
 
 | Gesture | Does |
 |---|---|
-| Tap | Click there |
+| Tap | Click there. Tap twice to double-click; the second tap doesn't have to hit the exact spot. |
 | Drag | Drag from there |
-| Hold | Right-click there |
+| Hold, or two-finger tap | Right-click there |
+| Two-finger drag | Scroll what's under your fingers |
+| Pinch | Zoom the picture on the phone |
+
+With `-output`, touches land on the monitor you see on the phone, not on the main one.
 
 Touches near the edge of the picture land exactly on the PC's edge, so the taskbar, close buttons and scrollbars are easy to hit.
 
@@ -176,7 +180,9 @@ Pinch to magnify, drag to look around, double-tap to zoom in or back out. Nothin
 
 Plus shortcuts for Copy, Paste, Paste from phone, Undo, Start, Switch app, Desktop and Close app.
 
-<kbd>Ctrl</kbd>, <kbd>Alt</kbd>, <kbd>Shift</kbd> and <kbd>Win</kbd> stay down for the next key. Tap <kbd>Ctrl</kbd>, type `s`, and the PC gets <kbd>Ctrl</kbd>+<kbd>S</kbd>. The bar closes when you go back to the screen.
+<kbd>Ctrl</kbd>, <kbd>Alt</kbd>, <kbd>Shift</kbd> and <kbd>Win</kbd> stay down for the next key, click or drag. Tap <kbd>Ctrl</kbd>, type `s`, and the PC gets <kbd>Ctrl</kbd>+<kbd>S</kbd>. Hold an arrow to repeat it. The bar closes when you go back to the screen.
+
+While the phone's keyboard is open, the picture moves up so the PC's mouse pointer stays in view above it.
 
 </details>
 
@@ -249,11 +255,11 @@ Pass these to `run.ps1`, `fingertip` or `Start Fingertip.cmd`.
 
 | Option | Default | Does |
 |---|---|---|
-| `-bitrate` | `20M` | The most the video may use. Try `8M` if your Wi-Fi is busy. |
+| `-bitrate` | `20M` | The most the video may use. Try `8M` if your Wi-Fi is busy. Write the `M` or `k`: a plain `20` means 20 bits per second and is refused. |
 | `-adaptive` | `true` | Lower the bitrate on its own when the Wi-Fi struggles. `-adaptive=false` keeps it fixed. |
-| `-encoder` | `auto` | Force one: `nvenc`, `amf`, `qsv` or `x264` (CPU) |
-| `-fps` | `60` | Frame rate. 30 with the CPU encoder. |
-| `-output` | `0` | Which monitor to stream. `0` is the main one. |
+| `-encoder` | `auto` | Force one: `nvenc`, `amf`, `qsv` or `x264` (CPU). If it doesn't work on this PC, Fingertip says so and stops (with autostart, it tries again when a phone connects). |
+| `-fps` | `60` | Frame rate, 1 to 1000. 30 with the CPU encoder unless you set it. |
+| `-output` | `0` | Which monitor to stream. `0` is the main one. The numbers count the monitors on the first graphics card. |
 | `-awake` | off | Keep the PC awake while it's plugged in or a phone is connected. Off, the PC sleeps as usual. |
 | `-new-token` | | Unpair every phone |
 | `-https`, `-http`, `-udp` | `8443`, `8080`, `8189` | Ports for the app, the setup page and video |
@@ -267,6 +273,7 @@ Pass these to `run.ps1`, `fingertip` or `Start Fingertip.cmd`.
 | The icon worked before, but not now | Check the PC is on, signed in and not asleep, and that Fingertip is running. If the router gave the PC a new address, the icon points to the old one. Set it up from your PC's name instead, such as `http://my-pc.local:8080`, and the icon keeps working. |
 | The browser says the connection isn't private | The certificate isn't installed or trusted yet. Open `http://<your PC>:8080` and follow the steps. |
 | "Pair with your PC" appears again | This happens every 14 days, for safety, and after `-new-token`. You don't need to install the certificate again. Tap **Pair this phone** and click **Yes** on the PC. |
+| "Another device is using your PC" | Another phone or tab connected, and only one can at a time. Tap the screen to take the PC back. |
 | The phone shows "Tap to start" | The iPhone is in Low Power Mode, which stops video from starting on its own. Tap the button, or turn Low Power Mode off. |
 | Laggy, or the picture freezes | Move closer to the router, or try its other band (2.4 or 5 GHz) on the PC and the phone. Turn on **Stats for nerds** in Settings to see speed, loss and delay. |
 | A yellow dot in the corner | The Wi-Fi is weak, or the PC has lowered the quality to keep the picture smooth. It clears when the link improves. |
@@ -276,7 +283,7 @@ Pass these to `run.ps1`, `fingertip` or `Start Fingertip.cmd`.
 ## Limits
 
 - Admin prompts (UAC) and the lock screen can't be controlled yet.
-- One phone at a time. A new connection replaces the old one.
+- One phone at a time. A new connection replaces the old one, and the old phone doesn't reconnect until you tap it or open the app again.
 - One monitor at a time. `-output` picks which.
 - No audio yet: sound plays on the PC. The clipboard syncs text only.
 
@@ -291,6 +298,8 @@ agent/
   session.go           one phone connection (WebRTC)
   encoder.go           encoder choice, FFmpeg capture, switching, adaptive bitrate
   input_windows.go     mouse and keyboard via SendInput
+  inputmath.go         the arithmetic behind it
+  monitor_windows.go   where the captured monitor is on the desktop
   clipsync.go          clipboard sync
   volume.go            the PC volume slider
   static.go            serves the phone page, compressed
@@ -303,7 +312,7 @@ run.ps1                install what's missing, build and run, autostart
 package.ps1            build the portable zip
 ```
 
-From `agent/`, `go run ./cmd/probe -key <key>` acts as a phone. It checks pairing, video and the control channel. Add `-full` to also check keyframe requests, the bitrate steps and clipboard sync. That run replaces the text on your PC clipboard. Add `-volume` to check the volume slider, which changes the volume for a moment. Run it once with `-pair` instead of `-key` and click Yes on the PC to get a key.
+From `agent/`, `go run ./cmd/probe -key <key>` acts as a phone. It checks pairing, video and the control channel. Add `-full` to also check keyframe requests, the bitrate steps and clipboard sync. That run replaces the text on your PC clipboard. Add `-touch` to check where the pointer lands. It moves the cursor for about 5 seconds and never clicks. Add `-volume` to check the volume slider, which changes the volume for a moment. Run it once with `-pair` instead of `-key` and click Yes on the PC to get a key.
 
 [docs/STATUS.md](docs/STATUS.md) has the project status. [docs/phase0-latency-verdict.md](docs/phase0-latency-verdict.md) has the latency tests behind the design.
 

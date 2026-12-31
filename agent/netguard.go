@@ -59,11 +59,55 @@ func isLocal(ip netip.Addr, nets []netip.Prefix) bool {
 // anything is read from them.
 type localListener struct {
 	net.Listener
-	mu      sync.Mutex
-	refused int
-	lastLog time.Time
+	refused rareLog
+	crowded rareLog
 	nets    []netip.Prefix // used by Accept only
 	readAt  time.Time
+	mu      sync.Mutex
+	open    map[netip.Addr]int // connections per device
+}
+
+// maxConns is per device, so one that opens many can't keep the phone out.
+// Browsers use about 6.
+const maxConns = 50
+
+// countedConn tells the listener when it's closed.
+type countedConn struct {
+	net.Conn
+	closed func()
+}
+
+func (c *countedConn) Close() error {
+	c.closed()
+	return c.Conn.Close()
+}
+
+// CloseWrite is how net/http lets an error message arrive before it hangs up.
+func (c *countedConn) CloseWrite() error {
+	if t, ok := c.Conn.(*net.TCPConn); ok {
+		return t.CloseWrite()
+	}
+	return nil
+}
+
+// count wraps c, or returns nil if ip has too many connections already.
+func (l *localListener) count(c net.Conn, ip netip.Addr) net.Conn {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.open[ip] >= maxConns {
+		return nil
+	}
+	if l.open == nil {
+		l.open = map[netip.Addr]int{}
+	}
+	l.open[ip]++
+	return &countedConn{c, sync.OnceFunc(func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.open[ip]--; l.open[ip] == 0 {
+			delete(l.open, ip)
+		}
+	})}
 }
 
 // allowed checks a device against the PC's networks. Reading those takes about
@@ -85,20 +129,31 @@ func (l *localListener) Accept() (net.Conn, error) {
 		}
 		ap, err := netip.ParseAddrPort(c.RemoteAddr().String())
 		if err == nil && l.allowed(ap.Addr()) {
-			return c, nil
+			if cc := l.count(c, ap.Addr()); cc != nil {
+				return cc, nil
+			}
+			c.Close()
+			l.crowded.note("too many connections from one device", ap.Addr().String())
+			continue
 		}
 		c.Close()
-		l.noteRefused(c.RemoteAddr().String())
+		l.refused.note("refused a device outside this network", c.RemoteAddr().String())
 	}
 }
 
-// noteRefused logs at most once a minute, so a scan can't fill the log.
-func (l *localListener) noteRefused(addr string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.refused++
-	if time.Since(l.lastLog) > time.Minute {
-		log.Printf("refused a device outside this network: %s (%d so far)", addr, l.refused)
-		l.lastLog = time.Now()
+// rareLog logs something at most once a minute, so nobody can fill the log.
+type rareLog struct {
+	mu    sync.Mutex
+	count int
+	last  time.Time
+}
+
+func (r *rareLog) note(what, who string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.count++
+	if time.Since(r.last) > time.Minute {
+		log.Printf("%s: %s (%d so far)", what, who, r.count)
+		r.last = time.Now()
 	}
 }

@@ -17,8 +17,14 @@ function Install-WithWinget($id, $what) {
     throw "$what is missing and winget isn't available. Install $what yourself, then run this again."
   }
   Write-Host "Installing $what (one time)..."
-  winget install --id $id -e --accept-source-agreements --accept-package-agreements
+  winget install --id $id -e --source winget --accept-source-agreements --accept-package-agreements
+  $script:wingetCode = $LASTEXITCODE   # not 0 when it's already there, so the caller looks for the tool itself
   Update-PathFromRegistry
+}
+
+function Get-NotFoundMessage($what) {
+  if ($wingetCode) { return "$what could not be installed (winget error $wingetCode, see above). Install $what yourself, then run this again." }
+  "$what still not found. Open a new terminal and run this again."
 }
 
 function Find-Go {
@@ -38,7 +44,7 @@ function Find-FFmpeg {
 function Stop-Fingertip {
   # Only this folder's copy. Its FFmpeg stops with it.
   Get-Process fingertip -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe } | ForEach-Object {
-    Stop-Process -Id $_.Id -Force
+    Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue   # it may have just stopped by itself
     $_.WaitForExit(5000) | Out-Null
   }
 }
@@ -87,14 +93,14 @@ $go = Find-Go
 if (-not $go -and -not (Test-Path $exe)) {
   Install-WithWinget 'GoLang.Go' 'Go'
   $go = Find-Go
-  if (-not $go) { throw 'Go still not found. Open a new terminal and run this again.' }
+  if (-not $go) { throw (Get-NotFoundMessage 'Go') }
 }
 
 $ff = Find-FFmpeg
 if (-not $ff) {
   Install-WithWinget 'Gyan.FFmpeg' 'FFmpeg'
   $ff = Find-FFmpeg
-  if (-not $ff) { throw 'FFmpeg still not found. Open a new terminal and run this again.' }
+  if (-not $ff) { throw (Get-NotFoundMessage 'FFmpeg') }
 }
 
 # Build next to the running copy, so a failed build doesn't leave you without one.
@@ -104,11 +110,15 @@ if ($go) {
   if (Test-Path $exe) { Copy-Item $exe $new -Force }   # lets Go skip the work when nothing changed
   Push-Location "$PSScriptRoot\agent"
   try {
-    & $go build -trimpath -ldflags '-s -w' -o $new .   # without debug tables, a third smaller
-    if ($LASTEXITCODE -ne 0) { throw 'go build failed. A copy that was already running still is.' }
-    if ($autostart -eq 'on') {
-      & $go build -trimpath -ldflags '-s -w -H windowsgui' -o $newLauncher ./cmd/hidden
-      if ($LASTEXITCODE -ne 0) { throw 'go build failed. A copy that was already running still is.' }
+    & $go build -trimpath -buildvcs=false -ldflags '-s -w' -o $new .   # no debug tables: a third smaller; no Git details: no new build after each commit
+    $ok = $LASTEXITCODE -eq 0
+    if ($ok -and $autostart -eq 'on') {
+      & $go build -trimpath -buildvcs=false -ldflags '-s -w -H windowsgui' -o $newLauncher ./cmd/hidden
+      $ok = $LASTEXITCODE -eq 0
+    }
+    if (-not $ok) {
+      Remove-Item $new, $newLauncher -Force -ErrorAction SilentlyContinue
+      throw 'go build failed. A copy that was already running still is.'
     }
   } finally { Pop-Location }
 } elseif ($autostart -eq 'on' -and -not (Test-Path $launcher)) {

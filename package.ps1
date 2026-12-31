@@ -24,11 +24,16 @@ New-Item -ItemType Directory -Force $dir | Out-Null
 
 Push-Location "$PSScriptRoot\agent"
 try {
-  & $go build -trimpath -ldflags '-s -w' -o "$dir\fingertip.exe" .
+  & $go build -trimpath -buildvcs=false -ldflags '-s -w' -o "$dir\fingertip.exe" .
   if ($LASTEXITCODE -ne 0) { throw 'go build failed' }
 } finally { Pop-Location }
 
 Copy-Item $ff "$dir\ffmpeg.exe"   # fingertip.exe looks next to itself first
+# Scoop and Chocolatey put a tiny launcher on the PATH, and "shared" builds need
+# DLLs next to them. Neither works on another PC.
+if ((Get-Item "$dir\ffmpeg.exe").Length -lt 20MB) {
+  throw "$ff is not a complete FFmpeg in one file. Install one with: winget install Gyan.FFmpeg"
+}
 Set-Content -Encoding ascii "$dir\Start Fingertip.cmd" "@echo off`r`ncd /d `"%~dp0`"`r`nfingertip.exe %*`r`npause`r`n"
 
 $zip = "$dist\Fingertip-windows.zip"
