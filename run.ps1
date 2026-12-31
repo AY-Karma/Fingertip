@@ -44,10 +44,10 @@ function Stop-Fingertip {
 }
 
 function Enable-Autostart($ffmpeg, $extra) {
-  # conhost --headless runs a console program without any window.
+  # The launcher runs fingertip.exe without any window (see agent\cmd\hidden).
   $quoted = @($extra | Where-Object { $_ } | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } })
-  $argLine = "--headless `"$exe`" -background -ffmpeg `"$ffmpeg`" $($quoted -join ' ')".Trim()
-  $action = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\conhost.exe" -Argument $argLine
+  $argLine = "`"$exe`" -background -ffmpeg `"$ffmpeg`" $($quoted -join ' ')".Trim()
+  $action = New-ScheduledTaskAction -Execute "`"$launcher`"" -Argument $argLine
   # Checks every minute while you're signed in, so it starts within a minute of
   # sign-in and comes back if it ever stops. A check does nothing if it's running.
   $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 1)
@@ -74,6 +74,7 @@ if ($rest.Count -gt 0 -and $rest[0] -eq 'autostart') {
   if ($rest -match '^--?new-token') { throw 'Run "fingertip -new-token" by itself first, then turn autostart on.' }
 }
 $exe = "$PSScriptRoot\agent\fingertip.exe"
+$launcher = "$PSScriptRoot\agent\fingertip-hidden.exe"
 
 if ($autostart -eq 'off') {
   if (Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue) { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false }
@@ -98,13 +99,20 @@ if (-not $ff) {
 
 # Build next to the running copy, so a failed build doesn't leave you without one.
 $new = "$PSScriptRoot\agent\fingertip.new.exe"
+$newLauncher = "$PSScriptRoot\agent\fingertip-hidden.new.exe"
 if ($go) {
   if (Test-Path $exe) { Copy-Item $exe $new -Force }   # lets Go skip the work when nothing changed
   Push-Location "$PSScriptRoot\agent"
   try {
     & $go build -trimpath -ldflags '-s -w' -o $new .   # without debug tables, a third smaller
     if ($LASTEXITCODE -ne 0) { throw 'go build failed. A copy that was already running still is.' }
+    if ($autostart -eq 'on') {
+      & $go build -trimpath -ldflags '-s -w -H windowsgui' -o $newLauncher ./cmd/hidden
+      if ($LASTEXITCODE -ne 0) { throw 'go build failed. A copy that was already running still is.' }
+    }
   } finally { Pop-Location }
+} elseif ($autostart -eq 'on' -and -not (Test-Path $launcher)) {
+  throw 'Autostart needs Go once, to build its launcher. Install Go, then run this again.'
 } else {
   Write-Host 'Go not found; running the existing fingertip.exe without rebuilding.'
 }
@@ -114,7 +122,15 @@ if ($go) {
 Stop-Fingertip
 if ($go) {
   for ($try = 1; ; $try++) {   # antivirus or OneDrive may hold the file for a moment
-    try { Move-Item $new $exe -Force; break } catch { if ($try -ge 10) { throw }; Start-Sleep -Milliseconds 500 }
+    try {
+      if (Test-Path $new) { Move-Item $new $exe -Force }
+      if ($autostart -eq 'on') { Move-Item $newLauncher $launcher -Force }
+      break
+    } catch {
+      if ($try -ge 10) { throw }
+      Start-Sleep -Milliseconds 500
+      Stop-Fingertip   # the every-minute check may have started it again
+    }
   }
 }
 

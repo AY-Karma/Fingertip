@@ -1,7 +1,8 @@
 // probe is a developer smoke test that acts like the phone: it pairs with the
 // agent, receives video for a few seconds, and exercises the control channel.
 //
-//	go run ./cmd/probe -key <pairing key>
+//	go run ./cmd/probe -pair    (once; prints a key)
+//	go run ./cmd/probe -key <key>
 //
 // It nudges the mouse 3 px right and back, so the cursor ends where it started.
 //
@@ -12,6 +13,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -27,12 +29,18 @@ import (
 )
 
 func main() {
-	url := flag.String("url", "http://localhost:8080", "agent base URL")
-	key := flag.String("key", "", "pairing key (from %APPDATA%\\Fingertip\\config.json)")
+	url := flag.String("url", "https://localhost:8443", "agent base URL")
+	key := flag.String("key", "", "this probe's key, from an earlier -pair")
+	askPair := flag.Bool("pair", false, "pair first: click Yes on the PC. Prints the key")
 	dur := flag.Duration("d", 4*time.Second, "receive duration")
 	full := flag.Bool("full", false, "also test keyframe requests, adaptive bitrate and clipboard sync")
 	screen := flag.Bool("screen", false, "also test turning the picture off and on")
+	volume := flag.Bool("volume", false, "also test the volume slider (changes the PC volume for a moment)")
 	flag.Parse()
+	http.DefaultTransport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // a test tool, on this PC
+	if *askPair {
+		*key = pairWith(*url)
+	}
 
 	// 1. An unpaired client must be refused.
 	r, err := http.Post(*url+"/offer", "application/json", bytes.NewReader([]byte("{}")))
@@ -55,7 +63,9 @@ func main() {
 	var rates []string
 	var frameTimes []time.Time
 	var clips []string
+	vols := make(chan string, 16) // "level muted ok"
 	dc.OnOpen(func() {
+		dc.SendText(`{"t":"follow","d":true}`) // as if zoomed in: send the mouse position
 		for i := 0; i < 5; i++ {
 			dc.SendText(fmt.Sprintf(`{"t":"ping","t0":%d}`, time.Now().UnixMilli()))
 			time.Sleep(50 * time.Millisecond)
@@ -68,6 +78,8 @@ func main() {
 		var p struct {
 			T         string
 			S         string
+			OK, D     bool
+			X         float64
 			Kbps, Fps int
 		}
 		json.Unmarshal(m.Data, &p)
@@ -77,6 +89,11 @@ func main() {
 			pongs++
 		case "cur":
 			curs++
+		case "vol":
+			select {
+			case vols <- fmt.Sprintf("%.2f %v %v", p.X, p.D, p.OK):
+			default:
+			}
 		case "rate":
 			rates = append(rates, fmt.Sprintf("%d kbps @ %d", p.Kbps, p.Fps))
 		case "clip":
@@ -156,6 +173,31 @@ func main() {
 		dc.SendText(`{"t":"screen","d":true}`)
 		fmt.Printf("screen on again:  %d frames in 3 s (want >= 1)\n", count(3*time.Second))
 	}
+	if *volume {
+		ask := func(msg string) (x float64, muted, ok bool) {
+			dc.SendText(msg)
+			mu.Unlock()
+			defer mu.Lock()
+			select {
+			case v := <-vols:
+				fmt.Sscan(v, &x, &muted, &ok)
+			case <-time.After(2 * time.Second):
+			}
+			return
+		}
+		was, wasMuted, ok := ask(`{"t":"vol"}`)
+		want := was + 0.05
+		if want > 1 {
+			want = was - 0.05
+		}
+		got, m1, _ := ask(fmt.Sprintf(`{"t":"volset","x":%.2f}`, want))
+		_, m2, _ := ask(`{"t":"mute","d":true}`)
+		fmt.Printf("volume:           answered %v, %.2f -> %.2f (want %.2f), unmuted %v, muted %v (want true)\n", ok, was, got, want, !m1, m2)
+		if ok {
+			ask(fmt.Sprintf(`{"t":"volset","x":%.2f}`, was))
+			ask(fmt.Sprintf(`{"t":"mute","d":%v}`, wasMuted))
+		}
+	}
 	if !*full {
 		return
 	}
@@ -233,4 +275,34 @@ func isSPS(p []byte) bool {
 		}
 	}
 	return false
+}
+
+// pairWith asks the PC for a key, the way a phone does.
+func pairWith(url string) string {
+	call := func(method, id string) (out struct{ ID, Code, State, Key string }) {
+		req, _ := http.NewRequest(method, url+"/pair", nil)
+		req.Header.Set("X-Pair-Id", id)
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			log.Fatal(err)
+		}
+		defer r.Body.Close()
+		if r.StatusCode != 200 {
+			log.Fatalf("pairing: HTTP %d", r.StatusCode)
+		}
+		json.NewDecoder(r.Body).Decode(&out)
+		return out
+	}
+	q := call("POST", "new")
+	fmt.Printf("pairing:          code %s, click Yes on the PC\n", q.Code)
+	for {
+		time.Sleep(500 * time.Millisecond)
+		if a := call("GET", q.ID); a.State != "waiting" {
+			if a.Key == "" {
+				log.Fatalf("pairing: %s", a.State)
+			}
+			fmt.Printf("paired:           key %s\n", a.Key)
+			return a.Key
+		}
+	}
 }

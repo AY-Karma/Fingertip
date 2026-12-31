@@ -25,12 +25,18 @@
   <span>iPhone Low Power Mode stops video from starting on its own.</span>
 </button>
 
-<div id="status" class="chip" hidden></div>
+<div id="status" class="chip" role="status" hidden></div>
 <pre id="stats" hidden></pre>
 
 <textarea id="kbd" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" aria-label="Keyboard input"></textarea>
 
 <div id="keys" class="bar" hidden></div>
+
+<div id="volume" class="bar" hidden>
+  <button id="btnMute" aria-label="Mute the PC">Mute</button>
+  <input id="vol" type="range" min="0" max="100" step="1" aria-label="PC volume">
+  <span id="volText"></span>
+</div>
 
 <div id="toolbar" class="bar">
   <div class="seg" role="group" aria-label="Touch mode">
@@ -39,6 +45,7 @@
   </div>
   <button id="btnKbd" aria-label="Keyboard">Keyboard</button>
   <button id="btnKeys" aria-label="Extra keys">Keys</button>
+  <button id="btnVol" aria-label="PC volume"><svg viewBox="0 0 20 18" width="18" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 6.5v5h3l4.5 4v-13L5 6.5zM13 6a4.2 4.2 0 0 1 0 6M15.5 3.2a8 8 0 0 1 0 11.6"/></svg></button>
   <button id="btnScreen" aria-label="Show the PC screen on the phone"><svg viewBox="0 0 20 18" width="18" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="1.5" y="1.5" width="17" height="11.5" rx="2"/><path d="M6.5 16.5h7"/></svg></button>
   <button id="btnZoom" aria-label="Zoom mode: magnify on the phone only">Zoom</button>
   <button id="btnFit" aria-label="Reset zoom" hidden>1×</button>
@@ -57,6 +64,8 @@
       <b>Touch:</b> tap where you want to click · drag to drag · hold to right-click.<br>
       <b>Zoom</b> button: magnify the picture on your phone only. Pinch to zoom, drag to look around, double-tap to zoom in or back out. Your PC is not touched. Tap Zoom again to control the PC.<br>
       <b>Screen</b> button (the monitor icon): turn the picture off when you only need the trackpad and keyboard. Your PC then stops capturing and sending its screen.<br>
+      <b>Volume</b> button (the speaker icon): change or mute your PC's volume. The phone's own side buttons can't do it: iPhones don't let web apps see them.<br>
+      <b>Keys:</b> tap Ctrl, Alt, Shift or Win, then a key, a click or a drag. Hold an arrow to repeat it.<br>
       <b>Clipboard:</b> text you copy on the PC is put on your phone clipboard at your next touch. To send phone text to the PC, open Keys → <b>Paste from phone</b>.
     </div>
     <p id="a2hs" class="help" hidden></p>
@@ -64,6 +73,15 @@
       <button id="btnReconnect">Reconnect</button>
       <button id="btnClose" class="primary">Done</button>
     </div>
+  </div>
+</div>
+
+<div id="pairSheet" class="sheet" hidden>
+  <div class="card">
+    <h2>Pair with your PC</h2>
+    <div id="pairCode" hidden></div>
+    <p id="pairText" class="help" aria-live="polite"></p>
+    <div class="row"><button id="btnPair" class="primary">Pair this phone</button></div>
   </div>
 </div>
 

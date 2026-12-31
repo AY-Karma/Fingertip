@@ -107,7 +107,14 @@ func ffmpegArgsFor(kind string, c encCfg, output []string) []string {
 		"-f", "lavfi", "-i", fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=1:dup_frames=0", *flagOutput, c.fps)}
 	switch kind {
 	case "nvenc": // takes the captured GPU frames directly
-		a = append(a, "-vf", "setpts=PTS", "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0", "-bf", "0", "-profile:v", "baseline")
+		// The next preset takes 1.2 ms more per frame. On the lower steps it wins that
+		// back by sending less, is sharper, and keeps to the bitrate: at 1.6 Mbit/s
+		// p1 sent 2.8 while scrolling, p2 1.9.
+		preset := "p1"
+		if c.kbps <= 5000 {
+			preset = "p2"
+		}
+		a = append(a, "-vf", "setpts=PTS", "-c:v", "h264_nvenc", "-preset", preset, "-tune", "ull", "-zerolatency", "1", "-delay", "0", "-bf", "0", "-profile:v", "baseline")
 		// Aim for a quality, with the bitrate as the ceiling: each frame costs only
 		// what changed on screen. A constant bitrate spent 20 Mbit/s on a blinking
 		// caret, and still showed a new window blurry at first.
@@ -141,8 +148,10 @@ func ffmpegArgsFor(kind string, c encCfg, output []string) []string {
 
 // pickEncoder tries each encoder with one real captured frame and keeps the
 // first that works (about half a second each). It reports false when none does,
-// which also happens while the screen is locked.
-func pickEncoder(ff string) bool {
+// which also happens while the screen is locked. A screen that is off or still
+// gives no frame at all. Unless it is being nudged, that says nothing about the
+// encoder, so the others aren't tried.
+func pickEncoder(ff string, nudged bool) bool {
 	want := strings.ToLower(*flagEncoder)
 	for _, k := range encoderKinds {
 		if want != "auto" && want != k.id {
@@ -151,11 +160,15 @@ func pickEncoder(ff string) bool {
 		args := ffmpegArgsFor(k.id, encCfg{4000, 30}, []string{"-frames:v", "1", "-f", "null", "-"})
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		out, err := exec.CommandContext(ctx, ff, args...).CombinedOutput()
+		noFrame := ctx.Err() != nil
 		cancel()
 		if err == nil {
 			chosenEncoder = k.id
 			log.Printf("video encoder: %s", k.label)
 			return true
+		}
+		if noFrame && !nudged {
+			return false
 		}
 		if want != "auto" {
 			log.Fatalf("encoder %s doesn't work on this PC: %s", k.id, strings.TrimSpace(string(out)))
@@ -172,12 +185,27 @@ var (
 	encoderOK bool
 )
 
-// ensureEncoder picks the encoder if that hasn't worked yet.
-func ensureEncoder(ff string) bool {
+// ensureEncoder picks the encoder if that hasn't worked yet. With nudge, for when
+// someone is waiting, it moves the mouse 1 px and back until there is a picture.
+func ensureEncoder(ff string, nudge bool) bool {
+	if nudge {
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			for {
+				select {
+				case <-done:
+					return
+				case <-time.After(300 * time.Millisecond):
+					wakeDisplay()
+				}
+			}
+		}()
+	}
 	encoderMu.Lock()
 	defer encoderMu.Unlock()
 	if !encoderOK {
-		encoderOK = pickEncoder(ff)
+		encoderOK = pickEncoder(ff, nudge)
 	}
 	return encoderOK
 }
@@ -268,7 +296,20 @@ func (s *session) switchEncoder(cfg encCfg, why string) {
 	s.startLocked(why)
 }
 
-// requestKeyframe answers the phone's keyframe requests (PLI), at most once a second.
+// answerPLI handles a browser's request for a keyframe. Browsers also send one
+// when no frame came for about 3 seconds, which is normal on a still screen. If
+// the phone shows the last frame that was sent, nothing is missing.
+func (s *session) answerPLI() {
+	s.mu.Lock()
+	upToDate := s.shownTS != 0 && s.shownTS == lastSentTS.Load()
+	s.mu.Unlock()
+	if upToDate && time.Since(time.Unix(0, s.lastFrame.Load())) > time.Second {
+		return
+	}
+	s.requestKeyframe("phone lost part of the picture")
+}
+
+// requestKeyframe sends the phone a keyframe, at most once a second.
 func (s *session) requestKeyframe(why string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -441,7 +482,7 @@ func (s *session) onFrame(e *encoder, au []byte) {
 		if switched {
 			s.pending = s.pending[:0]
 		}
-		if len(s.pending) < 240 {
+		if len(s.pending) < maxPending {
 			s.pending = append(s.pending, media.Sample{Data: au, Duration: since})
 		}
 		return
@@ -464,7 +505,32 @@ func (s *session) onFrame(e *encoder, au []byte) {
 // ms once typing and scrolling mix). So the clock is moved first, by an empty sample.
 func (s *session) writeFrame(au []byte, since time.Duration) error {
 	s.track.WriteSample(media.Sample{Duration: since})
-	return s.track.WriteSample(media.Sample{Data: au})
+	err := s.track.WriteSample(media.Sample{Data: au})
+	if s.tail != nil {
+		s.tail.Stop()
+	}
+	s.tail = time.AfterFunc(tailWait, func() { s.closeTail(au, 2) })
+	s.tailOf = &au[0]
+	return err
+}
+
+// tailWait is longer than the time between frames, so it only passes when the
+// screen goes still.
+const tailWait = 50 * time.Millisecond
+
+// closeTail sends an empty packet after the last frame before a pause. A browser
+// only notices a lost packet when a later one arrives, so without this a loss at
+// the end of that frame left the old picture on the phone for about 3 seconds.
+func (s *session) closeTail(au []byte, times int) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.tailOf != &au[0] { // another frame went out
+		return
+	}
+	s.track.GeneratePadding(1)
+	if times > 1 { // that one can get lost too
+		s.tail = time.AfterFunc(tailWait, func() { s.closeTail(au, times-1) })
+	}
 }
 
 // ---------- adaptive bitrate ----------
@@ -484,6 +550,8 @@ type rateCtl struct {
 	lastUp   time.Time
 	lastDown time.Time
 	rtts     []float64
+	out      bool      // the Wi-Fi is gone for a moment
+	outAt    time.Time // when that last began
 }
 
 // quality is one report from the phone, covering about a second.
@@ -495,11 +563,14 @@ type quality struct {
 	Rtt  float64 `json:"rtt"`  // ping time, ms
 	Fz   float64 `json:"fz"`   // picture freezes
 	Kbps float64 `json:"kbps"` // received video rate
+	Gap  float64 `json:"gap"`  // time since the last packet came in, ms
+	Ts   uint32  `json:"ts"`   // RTP time of the frame on the phone's screen, 0 if unknown
 	Sent float64 `json:"-"`    // video rate the PC sent in that time
 }
 
 func (s *session) onQuality(q quality) {
 	s.mu.Lock()
+	s.shownTS = q.Ts
 	if s.closed || s.screenOff || len(s.ladder) < 2 {
 		s.mu.Unlock()
 		return
@@ -540,6 +611,19 @@ func (rc *rateCtl) update(q quality, ladder []encCfg, settling bool, now time.Ti
 	// Wi-Fi, 2.4 GHz above all, has short delays that aren't our doing: a
 	// neighbour, Bluetooth, the phone looking for other networks. Sending less
 	// only helps if we're what fills the link.
+	// On a full link packets keep coming, late. When none come at all the Wi-Fi is
+	// gone for a moment, and lowering the quality doesn't bring it back. Wait it
+	// out, up to and including the first report after it. Twice in 10 seconds is a
+	// bad link all the same.
+	gone := q.Gap > 250 && queue > 150
+	if rc.out {
+		rc.out = gone
+		return ""
+	}
+	if gone && busy && now.Sub(rc.outAt) > 10*time.Second {
+		rc.out, rc.outAt, rc.bad = true, now, 0
+		return ""
+	}
 	if !busy {
 		queue, q.Jb = 0, 0
 	}
@@ -550,8 +634,12 @@ func (rc *rateCtl) update(q quality, ladder []encCfg, settling bool, now time.Ti
 	// going out than coming in, the link is full.
 	long := queue > 150 || q.Jb > 250
 	full := q.Kbps > 0 && q.Sent > 1.25*q.Kbps
+	// A full buffer alone means uneven arrival, not a full link, which would delay
+	// the pings too. Sending less doesn't empty it: on 2026-12-31 the quality went
+	// from 5 to 1.6 Mbit/s while the buffer stayed at 121-131 ms.
+	held := q.Jb > 120 && (queue > 40 || loss > 0.01 || nack > 0.02)
 	severe := loss > 0.12 || (long && full)
-	bad := severe || long || loss > 0.03 || nack > 0.08 || (queue > 40 && q.Rtt > 50) || q.Jb > 120 || froze
+	bad := severe || long || loss > 0.03 || nack > 0.08 || (queue > 40 && q.Rtt > 50) || held || froze
 	good := loss < 0.01 && nack < 0.02 && queue < 20 && q.Jb < 80 && !froze
 	if settling { // a switch is under way; judge the new setting once it's running
 		rc.bad, rc.goodBusy = 0, 0
@@ -610,6 +698,9 @@ func flagSet(name string) bool {
 	return set
 }
 
+// maxPending is how many frames wait for the phone to connect: 4 s at 60 fps.
+const maxPending = 240
+
 // markConnected sends any frames made during the handshake, then streams live.
 func (s *session) markConnected() {
 	s.writeMu.Lock()
@@ -623,6 +714,9 @@ func (s *session) markConnected() {
 	if len(s.pending) > 0 && !s.shown {
 		s.shown = true
 		log.Printf("[s%d] first frame out %d ms after the phone asked", s.id, time.Since(s.offerAt).Milliseconds())
+	}
+	if len(s.pending) >= maxPending { // later frames were dropped, so the picture can't continue from here
+		go s.requestKeyframe("connecting took long")
 	}
 	s.pending, s.connected = nil, true
 }

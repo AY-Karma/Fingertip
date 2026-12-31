@@ -27,3 +27,21 @@ func TestPointerOrder(t *testing.T) {
 		t.Errorf("got  %q\nwant %q", got, want)
 	}
 }
+
+func TestTouchDragOrder(t *testing.T) {
+	var got []string
+	p := &pointerState{point: func(x, y float64) { got = append(got, fmt.Sprintf("at %.1f,%.1f", x, y)) }}
+	act := func(what string) { p.act(func() { got = append(got, what) }) }
+	at := func(n, c int, x float64) { p.update(ctlMsg{N: n, C: c, A: []float64{x, x}}) }
+	at(1, 1, 0.1) // before the press got here
+	act("press")
+	at(3, 1, 0.3)
+	at(2, 1, 0.2) // late
+	at(4, 1, 0.4) // sent again on the reliable channel before letting go
+	act("release")
+	at(4, 1, 0.4) // the first copy comes after the release: must change nothing
+	want := []string{"press", "at 0.1,0.1", "at 0.3,0.3", "at 0.4,0.4", "release"}
+	if !slices.Equal(got, want) {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+}

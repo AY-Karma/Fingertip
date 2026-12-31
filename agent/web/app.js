@@ -18,18 +18,52 @@ const cfg = {
   screen: store.get('screen', true), // false: input only, the PC sends no picture
 };
 
-// ---------- pairing key ----------
-// The key comes from the QR code (?k=...). It's kept in the URL too, so
-// "Add to Home Screen" saves a link that is already paired.
-const pairKey = (() => {
-  const u = new URL(location.href);
-  let k = u.searchParams.get('k') || store.get('key', '');
-  if (k) {
-    store.set('key', k);
-    if (u.searchParams.get('k') !== k) { u.searchParams.set('k', k); history.replaceState(null, '', u); }
-  }
-  return k;
-})();
+// ---------- pairing ----------
+// This phone's own key. The PC hands it out once, after someone there said yes.
+let pairKey = store.get('key', '');
+if (location.search) history.replaceState(null, '', '/');
+const pairSheet = $('pairSheet'), btnPair = $('btnPair');
+let pairing = false;
+function needPairing(expired) {
+  setStatus('');
+  if (pairing || !pairSheet.hidden) return;
+  // The Home Screen app doesn't share its key with the browser, so pairing
+  // before adding the icon would mean doing it twice.
+  const app = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
+  $('pairText').innerHTML = expired ? 'For safety, your PC asks again every 14 days. Tap the button, then click Yes on your PC if the codes match.'
+    : app ? 'Your PC will ask if this phone may connect.'
+    : 'First add Fingertip to your Home Screen: ' + homeScreenSteps() + '. Then open it from there and pair.<br><br>To use it in the browser instead, pair here.';
+  btnPair.classList.toggle('primary', !!(app || expired));
+  pairSheet.hidden = false;
+}
+async function pairNow() {
+  if (pairing) return;
+  pairing = true; btnPair.disabled = true; $('pairCode').hidden = true;
+  const say = (t) => { $('pairText').textContent = t; };
+  say('Asking your PC…');
+  try {
+    const r = await fetch('/pair', { method: 'POST', headers: { 'X-Pair-Id': 'new' } });
+    if (!r.ok) return say((await r.text()).trim());
+    const { id, code } = await r.json();
+    $('pairCode').textContent = code; $('pairCode').hidden = false;
+    say('Look at your PC. If it shows this code, click Yes there.');
+    for (const end = Date.now() + 150000; Date.now() < end;) {
+      await new Promise((res) => setTimeout(res, 1000));
+      let a;
+      try { a = await (await fetch('/pair', { headers: { 'X-Pair-Id': id } })).json(); } catch { continue; } // e.g. locked for a moment
+      if (a.state === 'waiting') continue;
+      if (a.key) {
+        pairKey = a.key; store.set('key', pairKey);
+        pairSheet.hidden = true; retry = 0; connect();
+        return;
+      }
+      break;
+    }
+    say("Your PC didn't allow it. Check that you clicked Yes, then try again.");
+  } catch { say("Can't reach your PC. Is Fingertip running, and are you on the same Wi-Fi?"); }
+  finally { pairing = false; btnPair.disabled = false; $('pairCode').hidden = true; }
+}
+btnPair.onclick = pairNow;
 
 // ---------- status chip ----------
 let statusText = '', flashText = '', warnText = '', shownStatus = '', flashTimer = 0;
@@ -62,16 +96,20 @@ const isOpen = () => !!dc && dc.readyState === 'open';
 const ACTS = new Set(['btn', 'key', 'combo', 'txt']); // the PC makes later moves wait for these
 function send(o) {
   if (!isOpen()) return;
+  // Without a connection a click would wait and land seconds later, on whatever
+  // is there by then. Letting go of a button or key is always sent.
+  if (ACTS.has(o.t) && o.d !== false && pc.connectionState !== 'connected') return;
   dc.send(JSON.stringify(o));
   if (ACTS.has(o.t)) out.acts++;
 }
 
 const OFFER_MS = 8000;
 async function connect() {
-  clearTimeout(retryTimer);
+  clearTimeout(retryTimer); retryTimer = 0;
   teardown();
-  if (!pairKey) { setStatus('Not paired. Scan the QR code shown on your PC.'); return; }
+  if (!pairKey) return needPairing();
   setStatus(retry ? 'Reconnecting…' : 'Connecting…');
+  fetch('/ready', { cache: 'no-store' }).catch(() => {}); // opens the secure connection now, so the offer needn't wait for it
   const myPc = pc = new RTCPeerConnection({ iceServers: [] });
   const tr = myPc.addTransceiver('video', { direction: 'recvonly' });
   try {
@@ -83,6 +121,7 @@ async function connect() {
   dc = myPc.createDataChannel('ctl', { ordered: true });
   ptrDc = myPc.createDataChannel('ptr', { ordered: false, maxRetransmits: 0 }); // never waits for a lost packet
   dc.onopen = () => {
+    view.wants = false; view.askCursor();
     send({ t: 'screen', d: cfg.screen }); // in case it was switched while connecting
     ping(); pingTimer = setInterval(ping, 500);
     clearInterval(statsTimer); statsTimer = setInterval(report, 1000);
@@ -91,6 +130,7 @@ async function connect() {
     const m = JSON.parse(e.data);
     if (m.t === 'cur') view.follow(m.x, m.y);
     else if (m.t === 'clip') clipFromPC(m);
+    else if (m.t === 'vol') volFromPC(m);
     else if (m.t === 'rate') { S.rate = m; renderStatus(); }
     else if (m.t === 'pong') {
       S.rtt = now() - m.t0; S.pings = S.pings.filter((t) => t > m.t0); S.rttMax = Math.max(S.rttMax, S.rtt);
@@ -107,8 +147,9 @@ async function connect() {
   myPc.onconnectionstatechange = () => {
     if (myPc !== pc) return;
     const st = myPc.connectionState;
-    if (st === 'connected') { clearTimeout(retryTimer); retry = 0; S.since = S.since || now(); setStatus(''); keepAwake(); }
-    if (st === 'failed' || st === 'disconnected' || st === 'closed') scheduleRetry();
+    if (st === 'connected') { clearTimeout(retryTimer); retryTimer = 0; retry = 0; S.since = S.since || now(); setStatus(''); keepAwake(); }
+    if (st === 'disconnected') rideOut(myPc);
+    if (st === 'failed' || st === 'closed') scheduleRetry();
   };
   try {
     await myPc.setLocalDescription(await myPc.createOffer());
@@ -133,7 +174,7 @@ async function connect() {
     });
     const problem = r.ok ? '' : (await r.text()).trim();
     if (myPc !== pc) return;
-    if (r.status === 401) { setStatus('This phone is not paired. Scan the QR code shown on your PC.'); return; }
+    if (r.status === 401) { pairKey = ''; store.set('key', ''); teardown(); return needPairing(problem === 'pairing expired'); } // the PC forgot this phone, or 14 days are over
     if (problem) { setStatus('Your PC says: ' + problem); scheduleRetry(); return; }
     sessionId = r.headers.get('X-Session') || '';
     // The PC was restarted with a newer phone app: load it.
@@ -141,15 +182,34 @@ async function connect() {
     if (build && appBuild && build !== appBuild) { teardown(true); location.reload(); return; }
     appBuild = appBuild || build;
     await myPc.setRemoteDescription(await r.json());
+    // Normally this takes well under a second. The PC gives up without a word.
+    setTimeout(() => { if (myPc === pc && ['new', 'connecting'].includes(myPc.connectionState)) scheduleRetry(); }, 6000);
   } catch (err) {
     if (myPc === pc) { setStatus("Can't reach your PC. Is Fingertip running, and are you on the same Wi-Fi?"); scheduleRetry(); }
   }
 }
 
+// rideOut waits for a connection that went quiet, usually a short gap in the
+// Wi-Fi. If the PC answers again but the old connection doesn't come back with
+// it, a new one is made. Until the PC answers, a new one couldn't work either.
+async function rideOut(myPc) {
+  const lost = () => myPc === pc && myPc.connectionState === 'disconnected';
+  const pause = (ms) => new Promise((res) => setTimeout(res, ms));
+  setStatus('Reconnecting…');
+  while (lost()) {
+    const req = new AbortController(), limit = setTimeout(() => req.abort(), 1000);
+    let up = false;
+    try { up = (await fetch('/ready', { cache: 'no-store', signal: req.signal })).ok; } catch {}
+    clearTimeout(limit);
+    await pause(up ? 400 : 200);
+    if (up && lost()) return connect();
+  }
+}
+
 function scheduleRetry() {
-  clearTimeout(retryTimer);
+  clearTimeout(retryTimer); retryTimer = 0;
   if (document.hidden) return;
-  const wait = Math.min(5000, 500 * 2 ** retry++);
+  const wait = Math.min(5000, 250 * 2 ** retry++);
   if (!statusText) setStatus('Reconnecting…');
   retryTimer = setTimeout(connect, wait);
 }
@@ -161,7 +221,7 @@ function teardown(leaving = false) {
   clearInterval(pingTimer); clearInterval(statsTimer);
   if (dc && dc.readyState === 'open') { try { dc.send('{"t":"release"}'); if (leaving) dc.send('{"t":"bye"}'); } catch {} }
   if (leaving && pc && sessionId && navigator.sendBeacon) {
-    try { navigator.sendBeacon(`/bye?k=${encodeURIComponent(pairKey)}&s=${sessionId}`); } catch {}
+    try { navigator.sendBeacon('/bye', JSON.stringify({ k: pairKey, s: sessionId })); } catch {}
   }
   sessionId = '';
   if (offerReq) offerReq.abort();
@@ -200,11 +260,13 @@ async function keepAwake() {
 // While the phone is locked or the app is in the background nothing runs: no
 // connection, no pings, no timers, and the PC stops capturing. Coming back
 // connects again at once.
-function leave() { clearTimeout(retryTimer); teardown(true); warnText = ''; statsEl.hidden = true; }
+function leave() { clearTimeout(retryTimer); retryTimer = 0; teardown(true); warnText = ''; statsEl.hidden = true; }
 function comeBack() { if (!document.hidden && !pc) { retry = 0; connect(); } }
 document.addEventListener('visibilitychange', () => (document.hidden ? leave() : comeBack()));
 addEventListener('pagehide', leave);
 addEventListener('pageshow', comeBack);
+// Wi-Fi is back while waiting for the next try: try now.
+addEventListener('online', () => { if (retryTimer && !document.hidden) { retry = 0; connect(); } });
 
 // ---------- connection quality + stats ----------
 // Once a second the phone tells the PC what it actually received. The PC uses
@@ -212,6 +274,10 @@ addEventListener('pageshow', comeBack);
 let prevStats = null, shownStats = '';
 const speeds = []; // Mbit/s for each of the last 30 seconds, for the stats graph
 function showStatsBox(on) { if (statsEl.hidden === on) statsEl.hidden = !on; }
+// The RTP time of the frame on screen, so the PC knows when nothing is missing.
+function shownFrame() {
+  try { return pc.getReceivers()[0].getSynchronizationSources()[0]?.rtpTimestamp || 0; } catch { return 0; }
+}
 async function report() {
   if (!pc || pc.connectionState !== 'connected') { warnText = ''; renderStatus(); showStatsBox(false); return; }
   if (!cfg.screen) { warnWeak(worstRtt() > 80); prevStats = null; renderStatus(); showStatsBox(false); return; } // no picture to measure
@@ -236,7 +302,8 @@ async function report() {
   const jb = de > 0 ? (d('jitterBufferDelay') / de) * 1000 : 0;
   const iceRtt = pair && pair.currentRoundTripTime != null ? pair.currentRoundTripTime * 1000 : null;
   const rtt = worstRtt() || iceRtt || 0;
-  send({ t: 'q', q: { pk: recv, ls: lost, nk: d('nackCount'), jb, rtt, fz: d('freezeCount'), kbps: mbps * 1000 } });
+  send({ t: 'q', q: { pk: recv, ls: lost, nk: d('nackCount'), jb, rtt, fz: d('freezeCount'), kbps: mbps * 1000,
+    gap: inb.lastPacketReceivedTimestamp ? Math.max(0, inb.timestamp - inb.lastPacketReceivedTimestamp) : 0, ts: shownFrame() } });
   // Backup for a lost keyframe request: video arriving but nothing decoding.
   S.stuck = recv > 20 && decoded === 0 ? S.stuck + 1 : 0;
   if (S.stuck >= 2) { S.stuck = 0; send({ t: 'kf' }); }
@@ -292,6 +359,7 @@ const view = {
   z: 1, px: 0, py: 0, cw: 0, ch: 0,
   ax: 0, ay: 0, aw: 1, ah: 1, // the safe area the picture lives in
   shown: '',                  // the transform on screen now
+  kb: 0,                      // height the phone's keyboard and the Keys bar cover
   layout() {
     const vw = video.videoWidth || 16, vh = video.videoHeight || 9;
     const W = innerWidth, H = innerHeight, ins = safeInsets();
@@ -305,8 +373,9 @@ const view = {
   // the PC's edges reachable inside it.
   clamp() {
     const w = this.cw * this.z, h = this.ch * this.z;
+    const ah = this.kb ? Math.max(60, innerHeight - this.ay - this.kb) : this.ah; // what the keyboard leaves
     this.px = w <= this.aw ? this.ax + (this.aw - w) / 2 : Math.min(this.ax, Math.max(this.ax + this.aw - w, this.px));
-    this.py = h <= this.ah ? this.ay + (this.ah - h) / 2 : Math.min(this.ay, Math.max(this.ay + this.ah - h, this.py));
+    this.py = h <= ah ? this.ay + (ah - h) / 2 : Math.min(this.ay, Math.max(this.ay + ah - h, this.py));
   },
   apply() {
     const t = `translate(${this.px}px, ${this.py}px) scale(${this.z})`;
@@ -314,6 +383,7 @@ const view = {
     video.style.transform = this.shown = t;
     const fit = this.z <= 1.01;
     if (btnFit.hidden !== fit) btnFit.hidden = fit;
+    this.askCursor();
   },
   // screen point -> 0..1 on the PC screen. Touches on the black bars, or just
   // inside the picture's edge, land exactly on the edge (taskbar, close button,
@@ -331,12 +401,18 @@ const view = {
     this.z = z; this.px = mx - nx * z; this.py = my - ny * z;
     this.clamp(); this.apply();
   },
-  // keep the PC cursor in view while zoomed in
+  // Keep the PC cursor in view while zoomed in, and above the phone's keyboard:
+  // you usually type where you last clicked. Otherwise only in Trackpad mode: in
+  // Touch mode and Zoom mode you point at the picture yourself, and moving it under
+  // your finger sends taps and drags astray. The PC sends the position when asked.
+  wants: false,
+  askCursor() {
+    const w = !zoomMode && (this.kb > 0 || (this.z > 1.01 && cfg.mode !== 'touch'));
+    if (w !== this.wants && isOpen()) { this.wants = w; send({ t: 'follow', d: w }); }
+  },
   follow(x, y) {
-    // Only in Trackpad mode. In Touch mode and Zoom mode you point at the picture
-    // yourself, and moving it under your finger sends taps and drags astray.
-    if (this.z <= 1.01 || gesture.pinching || zoomMode || cfg.mode === 'touch') return;
-    const W = innerWidth, H = innerHeight;
+    if (!this.wants || gesture.pinching || (cfg.mode === 'touch' && gesture.kind)) return;
+    const W = innerWidth, H = innerHeight - this.kb;
     const X = this.px + this.z * x * this.cw, Y = this.py + this.z * y * this.ch;
     const mx = W * 0.22, my = H * 0.22;
     if (X < mx) this.px += mx - X; else if (X > W - mx) this.px -= X - (W - mx);
@@ -344,6 +420,10 @@ const view = {
     this.clamp(); this.apply();
   },
   reset() { this.z = 1; this.clamp(); this.apply(); },
+  setKeyboard(h) {
+    if (h === this.kb) return;
+    this.kb = h; this.clamp(); this.apply(); this.askCursor();
+  },
 };
 // iOS in Low Power Mode refuses to start video without a tap, even muted. Show
 // our own start button then: the touch surface covers the one iOS draws.
@@ -368,8 +448,10 @@ addEventListener('resize', () => view.layout());
 const out = {
   mx: 0, my: 0, wx: 0, wy: 0, raf: 0,
   n: 0, acts: 0, tx: 0, ty: 0, tu: 0, tw: 0, again: 0, // messages, clicks and keys, totals, repeat timer
-  move(dx, dy) { this.mx += dx; this.my += dy; this.kick(); },
+  at: null, // where a finger drags in Touch mode, 0..1
+  move(dx, dy) { this.at = null; this.mx += dx; this.my += dy; this.kick(); },
   wheel(dx, dy) { this.wx += dx; this.wy += dy; this.kick(); },
+  point(x, y) { this.at = view.toPC(x, y); this.fresh = true; this.kick(); },
   kick() {
     if (this.raf) return;
     this.flush();
@@ -378,13 +460,14 @@ const out = {
   flush() {
     const ix = Math.trunc(this.mx), iy = Math.trunc(this.my);
     const wx = Math.trunc(this.wx), wy = Math.trunc(this.wy);
-    if (!(ix || iy || wx || wy)) return;
+    if (!(ix || iy || wx || wy || this.fresh)) return;
+    this.fresh = false;
     this.mx -= ix; this.my -= iy; this.wx -= wx; this.wy -= wy;
     if (!isOpen()) return;
     this.tx += ix; this.ty += iy; this.tu += wx; this.tw += wy;
     this.n++; this.post(); this.repeat(2);
   },
-  totals() { return { t: 'p', n: this.n, c: this.acts, x: this.tx, y: this.ty, u: this.tu, w: this.tw }; },
+  totals() { return { t: 'p', n: this.n, c: this.acts, x: this.tx, y: this.ty, u: this.tu, w: this.tw, a: this.at || undefined }; },
   post() {
     if (!ptrDc || ptrDc.readyState !== 'open') return send(this.totals());
     if (ptrDc.bufferedAmount < 400) ptrDc.send(JSON.stringify(this.totals())); // a stalled link: skip, don't pile up
@@ -393,10 +476,17 @@ const out = {
     clearTimeout(this.again);
     if (times) this.again = setTimeout(() => { this.post(); this.repeat(times - 1); }, 40);
   },
-  settle() { this.flush(); if (this.n) send(this.totals()); }, // surely there before what comes next
-  reset() { clearTimeout(this.again); this.n = this.acts = this.tx = this.ty = this.tu = this.tw = 0; },
+  // Surely there before what comes next, so there's nothing left to repeat.
+  settle() { this.flush(); clearTimeout(this.again); if (this.n) send(this.totals()); this.at = null; },
+  reset() { clearTimeout(this.again); this.at = null; this.fresh = false; this.n = this.acts = this.tx = this.ty = this.tu = this.tw = 0; },
 };
-function button(b, d) { out.settle(); send({ t: 'btn', b, d }); } // flush: press and let go where the pointer ended up
+// Ctrl, Alt, Shift or Win armed on the Keys bar are held during the click or drag.
+let clickMods = [];
+function button(b, d) {
+  if (d && mods.size) { clickMods = modList(); clickMods.forEach((vk) => send({ t: 'key', vk, d: true })); }
+  out.settle(); send({ t: 'btn', b, d }); // press and let go where the pointer ended up
+  if (!d && clickMods.length) { clickMods.forEach((vk) => send({ t: 'key', vk, d: false })); clickMods = []; clearMods(); }
+}
 function click(b) { button(b, true); button(b, false); }
 function absAt(x, y) { out.settle(); const [nx, ny] = view.toPC(x, y); send({ t: 'abs', x: nx, y: ny }); }
 
@@ -418,7 +508,7 @@ const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
 // double-tap toggles between fit and 2.5×.
 let zoomMode = false, zg = null, lastViewTap = { t: 0, x: 0, y: 0 };
 function setZoomMode(on) {
-  zoomMode = on;
+  zoomMode = on; view.askCursor();
   $('btnZoom').classList.toggle('on', on);
   flash(on ? 'Zoom mode: pinch, drag to look around. Your PC is not touched.' : 'Zoom mode off: touches control the PC again');
 }
@@ -454,7 +544,11 @@ function zoomTouch(type, e) {
 surface.addEventListener('touchstart', (e) => {
   e.preventDefault();
   cancelAnimationFrame(momentum); momentum = 0;
-  if (!$('keys').hidden && !kbdOpen) showKeys(false); // back on the screen: close the Keys bar
+  if (!$('keys').hidden && !kbdOpen) { // back on the screen: close the Keys bar
+    showKeys(false);
+    if (mods.size) flash([...mods].join(' + ') + ' + your next tap or key');
+  }
+  if (!$('volume').hidden) showVolume(false);
   if (zoomMode) return zoomTouch('start', e);
   const p = pts(e), t = performance.now();
   if (p.length === 1 && !gesture.kind) {
@@ -473,6 +567,8 @@ surface.addEventListener('touchstart', (e) => {
     g = { t0: t, d0: dist(p[0], p[1]), m0: m, lm: m, lt: t, moved: false, mode: null,
       z0: view.z, px0: view.px, py0: view.py, vx: 0, vy: 0 };
   } else if (p.length === 3) {
+    clearTimeout(g.hold);
+    if (gesture.kind === 'one' && g.dragging) button('l', false); // two fingers landed at once during a drag
     gesture.kind = 'three';
     g = { t0: t };
   }
@@ -493,7 +589,7 @@ surface.addEventListener('touchmove', (e) => {
       out.move(dx * gain, dy * gain);
     } else {
       if (!g.dragging) { g.dragging = true; absAt(g.x0, g.y0); button('l', true); }
-      absAt(p[0].x, p[0].y);
+      out.point(p[0].x, p[0].y);
     }
   } else if (gesture.kind === 'two' && p.length === 2) {
     const m = mid(p[0], p[1]), d = dist(p[0], p[1]);
@@ -580,7 +676,10 @@ function pressKey(vk) { send({ t: 'combo', mods: modList(), vk }); clearMods(); 
 function typeChars(s) {
   if (!s) return;
   if (mods.size) { for (const ch of s) send({ t: 'combo', mods: modList(), s: ch }); clearMods(); }
-  else send({ t: 'txt', s });
+  else { // in parts: one message can't be larger than 64 KB
+    const chars = Array.from(s);
+    for (let i = 0; i < chars.length; i += 4000) send({ t: 'txt', s: chars.slice(i, i + 4000).join('') });
+  }
 }
 
 kbd.addEventListener('beforeinput', (e) => {
@@ -625,7 +724,8 @@ function placeKeys() {
   if (kbdOpen && vv) {
     const covered = innerHeight - vv.height - vv.offsetTop;
     keys.style.bottom = Math.max(6, covered + 6) + 'px';
-  } else keys.style.bottom = '';
+    view.setKeyboard(covered > 80 ? Math.round(covered + keys.offsetHeight + 8) : 0); // no: a keyboard on a cable
+  } else { keys.style.bottom = ''; view.setKeyboard(0); }
 }
 if (window.visualViewport) { visualViewport.addEventListener('resize', placeKeys); visualViewport.addEventListener('scroll', placeKeys); }
 
@@ -633,7 +733,7 @@ if (window.visualViewport) { visualViewport.addEventListener('resize', placeKeys
 const KEY_BAR = [
   ['Esc', () => pressKey(VK.Esc)], ['Tab', () => pressKey(VK.Tab)],
   ['Ctrl', 'mod'], ['Alt', 'mod'], ['Shift', 'mod'], ['Win', 'mod'],
-  ['←', () => pressKey(VK.Left)], ['↑', () => pressKey(VK.Up)], ['↓', () => pressKey(VK.Down)], ['→', () => pressKey(VK.Right)],
+  ['←', () => pressKey(VK.Left), 'hold'], ['↑', () => pressKey(VK.Up), 'hold'], ['↓', () => pressKey(VK.Down), 'hold'], ['→', () => pressKey(VK.Right), 'hold'],
   ['Copy', () => send({ t: 'combo', mods: [VK.Ctrl], s: 'c' }), true],
   ['Paste', () => send({ t: 'combo', mods: [VK.Ctrl], s: 'v' })],
   ['Paste from phone', () => openPaste()],
@@ -646,10 +746,19 @@ const KEY_BAR = [
 for (const [label, act, sep] of KEY_BAR) {
   const b = document.createElement('button');
   b.textContent = label;
-  if (sep) b.classList.add('sep');
+  if (sep === true) b.classList.add('sep');
   if (act === 'mod') {
     b.classList.add('mod');
     b.onclick = () => { if (mods.has(label)) mods.delete(label); else mods.add(label); b.classList.toggle('armed', mods.has(label)); };
+  } else if (sep === 'hold') { // holding it down repeats, like a real key
+    let timer = 0, held = false;
+    const stop = () => { clearTimeout(timer); clearInterval(timer); };
+    b.addEventListener('pointerdown', () => {
+      stop(); held = false;
+      timer = setTimeout(() => { held = true; act(); timer = setInterval(act, 50); }, 400);
+    });
+    for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) b.addEventListener(ev, stop);
+    b.onclick = () => { if (!held) act(); held = false; };
   } else b.onclick = act;
   // keep the iOS keyboard open while tapping the bar
   b.addEventListener('pointerdown', (e) => { if (kbdOpen) e.preventDefault(); });
@@ -694,12 +803,17 @@ document.addEventListener('touchend', () => {
   if (copyToPhone(t)) flash('Copied from PC');
 }, true);
 
-// iPhone -> PC: a page can't read the clipboard on its own over http, so you
-// paste into a box and it's sent to the PC clipboard (and pasted there).
+// iPhone -> PC: the browser asks with its own small "Paste" button, then the text
+// goes to the PC clipboard (and is pasted there). If it won't, there's a box to
+// paste into.
 const pasteSheet = $('pasteSheet'), pasteBox = $('pasteBox');
 const CLIP_MAX = 200000; // characters; the PC drops anything longer
 let clipOutId = 0;
-function openPaste() {
+async function openPaste() {
+  try {
+    const t = await navigator.clipboard.readText();
+    if (t) return sendClipToPC(t);
+  } catch {}
   pasteBox.value = '';
   pasteSheet.hidden = false;
   pasteBox.focus();
@@ -725,6 +839,7 @@ pasteSheet.addEventListener('click', (e) => { if (e.target === pasteSheet) close
 
 // ---------- toolbar + settings ----------
 function showKeys(on) {
+  if (on && !$('volume').hidden) showVolume(false); // they share a place
   $('keys').hidden = !on;
   $('btnKeys').classList.toggle('on', on);
   placeKeys();
@@ -737,19 +852,59 @@ let hideTimer = 0;
 function bumpToolbar() {
   clearTimeout(hideTimer);
   hideTimer = setTimeout(() => {
-    if ($('keys').hidden && !kbdOpen && sheet.hidden && pasteSheet.hidden) $('toolbar').classList.add('hidden');
+    if ($('keys').hidden && $('volume').hidden && !kbdOpen && sheet.hidden && pasteSheet.hidden) $('toolbar').classList.add('hidden');
   }, HIDE_MS);
 }
 $('toolbar').addEventListener('pointerdown', bumpToolbar);
 $('keys').addEventListener('pointerdown', bumpToolbar);
+
+// ---------- PC volume ----------
+// iPhone browsers keep the side buttons to themselves (no event, and a page's
+// volume is read-only), so this is a slider of our own. The PC is asked where it
+// stands only while the slider is open.
+const vol = $('vol');
+let volMuted = false, volTouched = -1e9, volRaf = 0, volPoll = 0;
+function showVolume(on) {
+  $('volume').hidden = !on;
+  $('btnVol').classList.toggle('on', on);
+  clearInterval(volPoll);
+  if (!on) return bumpToolbar();
+  if (kbdOpen) kbd.blur();
+  if (!$('keys').hidden) showKeys(false);
+  send({ t: 'vol' });
+  volPoll = setInterval(() => send({ t: 'vol' }), 1000); // it may change on the PC too
+}
+function volFromPC(m) {
+  if (performance.now() - volTouched < 400) return; // an older answer would pull the slider back
+  vol.disabled = $('btnMute').disabled = !m.ok;
+  if (!m.ok) { $('volText').textContent = 'No sound'; return; }
+  vol.value = Math.round(m.x * 100); volMuted = m.d;
+  drawVolume();
+}
+function drawVolume() {
+  $('volText').textContent = volMuted ? 'Muted' : vol.value + '%';
+  $('btnMute').classList.toggle('on', volMuted);
+  $('btnMute').setAttribute('aria-pressed', volMuted);
+}
+vol.oninput = () => {
+  volTouched = performance.now(); volMuted = false;
+  drawVolume();
+  volRaf = volRaf || requestAnimationFrame(() => { volRaf = 0; send({ t: 'volset', x: vol.value / 100 }); });
+};
+$('btnMute').onclick = () => {
+  volTouched = performance.now(); volMuted = !volMuted;
+  drawVolume(); send({ t: 'mute', d: volMuted });
+};
+$('btnVol').onclick = () => showVolume($('volume').hidden);
+
 function setMode(m) {
-  cfg.mode = m; store.set('mode', m);
+  cfg.mode = m; store.set('mode', m); view.askCursor();
   document.querySelectorAll('[data-mode]').forEach((b) => b.classList.toggle('on', b.dataset.mode === m));
 }
 document.querySelectorAll('[data-mode]').forEach((b) => (b.onclick = () => setMode(b.dataset.mode)));
 $('btnKbd').addEventListener('pointerdown', (e) => { if (kbdOpen) e.preventDefault(); });
 $('btnKbd').onclick = toggleKeyboard;
-$('btnKeys').onclick = () => showKeys($('keys').hidden);
+$('btnKeys').onclick = () => { if (!$('keys').hidden) clearMods(); showKeys($('keys').hidden); };
 btnFit.onclick = () => view.reset();
 // Screen off: the PC stops capturing and sends no picture, so touches have the
 // Wi-Fi and the PC to themselves. Remembered, like the touch mode.

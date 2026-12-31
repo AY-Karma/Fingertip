@@ -1,10 +1,13 @@
 package main
 
 import (
+	"errors"
 	"log"
 	"net"
+	"net/netip"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/pion/transport/v5"
@@ -50,7 +53,48 @@ func (n *mediaNet) ListenUDP(network string, addr *net.UDPAddr) (transport.UDPCo
 	mediaConnsMu.Lock()
 	mediaConns = append(mediaConns, c)
 	mediaConnsMu.Unlock()
-	return c, nil
+	return &mediaConn{c}, nil
+}
+
+// mediaConn is a media socket that survives bad packets. Pion closes a socket
+// for good on any read error, and Windows reports one for a packet over 8 KB. So
+// one such packet, from any device on the network, would stop every phone from
+// connecting until Fingertip was restarted.
+type mediaConn struct{ *net.UDPConn }
+
+func (c *mediaConn) ReadFrom(b []byte) (n int, from net.Addr, err error) {
+	for {
+		if n, from, err = c.UDPConn.ReadFrom(b); !skipReadError(err) {
+			return n, from, err
+		}
+	}
+}
+
+// ReadFromAddrPort and WriteToAddrPort are what Pion uses when they exist: they
+// make no garbage for each packet.
+func (c *mediaConn) ReadFromAddrPort(b []byte) (n int, from netip.AddrPort, err error) {
+	for {
+		if n, from, err = c.ReadFromUDPAddrPort(b); !skipReadError(err) {
+			return n, from, err
+		}
+	}
+}
+
+func (c *mediaConn) WriteToAddrPort(b []byte, to netip.AddrPort) (int, error) {
+	return c.WriteToUDPAddrPort(b, to)
+}
+
+// skipReadError reports whether to read again after err: always, unless the
+// socket was closed or a deadline passed.
+func skipReadError(err error) bool {
+	var ne net.Error
+	if err == nil || errors.Is(err, net.ErrClosed) || (errors.As(err, &ne) && ne.Timeout()) {
+		return false
+	}
+	if !errors.Is(err, windows.WSAEMSGSIZE) {
+		time.Sleep(10 * time.Millisecond) // an error that stays mustn't keep the CPU busy
+	}
+	return true
 }
 
 // prioritize marks everything sent from local to the phone as video until the

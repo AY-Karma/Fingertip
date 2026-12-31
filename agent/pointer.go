@@ -9,7 +9,8 @@ import "sync"
 // Each message carries the totals since connecting, so the next one makes up for
 // any that got lost. Clicks and keys stay on "ctl". A move made after a click
 // says so (C, the number of clicks and keys before it) and waits for that click,
-// so a drag always starts where the button went down.
+// so a drag always starts where the button went down. In Touch mode a message
+// carries the finger's place on the screen (A) instead of a distance.
 type pointerState struct {
 	mu         sync.Mutex
 	seq        int // newest totals applied
@@ -18,6 +19,7 @@ type pointerState struct {
 	waiting    *ctlMsg // newest totals, made after a click that isn't here yet
 	move       func(dx, dy int32)
 	scroll     func(dx, dy int32)
+	point      func(x, y float64)
 }
 
 // update takes new totals. Old and repeated ones are ignored.
@@ -44,6 +46,9 @@ func (p *pointerState) apply(m ctlMsg) {
 	}
 	if du != 0 || dw != 0 {
 		p.scroll(int32(du), int32(dw))
+	}
+	if len(m.A) == 2 {
+		p.point(m.A[0], m.A[1])
 	}
 }
 

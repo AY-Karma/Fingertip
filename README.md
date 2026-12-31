@@ -62,8 +62,9 @@ powershell -NoProfile -Command "$d=(Get-Location).Path; $p=[Environment]::GetEnv
 
 Then on the phone:
 
-1. **Scan the QR code** in the PC's window with the camera. It opens in your default browser.
-2. **Add it to your Home Screen.** Settings in the app shows the steps for your browser. The saved icon is already paired, so next time you just tap it.
+1. **Scan the QR code** in the PC's window with the camera and follow the steps. Once per phone, you install your PC's certificate and turn on trust for it, which makes the connection private. On an iPhone, use Safari for this.
+2. **Open Fingertip and add it to your Home Screen.** The page shows the steps for your browser.
+3. **Open it from the new icon and tap Pair this phone.** Your PC asks if you want to allow it. Check that both show the same code and click **Yes**. After that you just tap the icon. For safety, your PC asks again every 14 days.
 
 > [!IMPORTANT]
 > Use the Wi-Fi band with the stronger signal where you sit. Close to the router that's usually **5 GHz**. Further away or behind walls, **2.4 GHz** is often faster and steadier. Fingertip adapts to either.
@@ -84,7 +85,7 @@ Fingertip then runs without a window. It starts within a minute of signing in to
 | To | Do this |
 |---|---|
 | Stop it | `fingertip autostart off` |
-| See the QR code again, for a new phone | Type `fingertip`. It takes over from the hidden copy, which returns within a minute after you press <kbd>Ctrl</kbd>+<kbd>C</kbd>. |
+| Add another phone | Open `http://<your PC's name>.local:8080` on it, or type `fingertip` to see the QR code. That takes over from the hidden copy, which returns within a minute after you press <kbd>Ctrl</kbd>+<kbd>C</kbd>. |
 | Use your own settings | Add them at the end, such as `fingertip autostart on -bitrate 8M` |
 
 This needs the `fingertip` command from the first setup section above, and isn't in the portable zip yet.
@@ -104,16 +105,17 @@ This needs the `fingertip` command from the first setup section above, and isn't
 > [!WARNING]
 > **Read this before you use Fingertip.** A paired phone can see your screen and use your mouse, keyboard and clipboard, as if it were sitting at your PC.
 >
-> **Your link is the key**
-> - The QR code, the link and the Home Screen icon all contain your pairing key. Anyone on your network who has it can control your PC. Don't share them, post screenshots of them or sync the link as a bookmark.
-> - The key doesn't expire, and the PC doesn't ask before a paired phone connects.
-> - Lost your phone, or think someone has the link? Run `fingertip -new-token`. It unpairs every phone and shows a new QR code.
+> **You decide which phones connect**
+> - The QR code and the link hold no secret. A new phone can only connect after someone at the PC clicks **Yes**. Only allow a phone that's yours and shows the same code.
+> - Each phone gets its own key, which doesn't expire. The PC doesn't ask again for a phone it has allowed.
+> - Lost your phone? Run `fingertip -new-token`. It unpairs every phone.
 >
 > **Your network**
 > - Use it only on Wi-Fi you trust. Not in a café, hotel, office or dorm, and not on a guest network.
-> - The page loads over plain HTTP, not HTTPS. Someone on the same network could read your key as the phone connects. The video, typing and clipboard that follow are encrypted.
+> - Everything goes over an encrypted connection. Install the certificate on your own Wi-Fi, because that one download can't be protected yet. If your browser warns that the connection isn't private after setup, don't continue.
+> - The certificate belongs to your PC and is limited to home-network addresses and `.local` names. To remove it from an iPhone, go to Settings → General → VPN & Device Management.
 > - If you allowed **Public** networks in the Windows firewall, Fingertip can be reached on every Wi-Fi the PC joins. Run `fingertip autostart off` before you take the PC somewhere else.
-> - Fingertip refuses devices outside the PC's own network. Still, never open ports 8080 or 8189 on your router. It isn't built to face the internet.
+> - Fingertip refuses devices outside the PC's own network. Still, never open ports 8080, 8443 or 8189 on your router. It isn't built to face the internet.
 >
 > **Your PC**
 > - With autostart on, Fingertip runs without a window, so nothing on the PC shows that it's there or that a phone is connected.
@@ -179,12 +181,19 @@ Plus shortcuts for Copy, Paste, Paste from phone, Undo, Start, Switch app, Deskt
 </details>
 
 <details name="controls">
+<summary><b>Volume</b>. Change the PC's volume.</summary>
+
+Tap the speaker icon, then drag the slider or tap Mute. It moves the same volume as the Windows taskbar. The phone's side buttons can't do this: iPhone browsers don't let a page see them.
+
+</details>
+
+<details name="controls">
 <summary><b>Clipboard</b>. Copy on one, paste on the other.</summary>
 
 | From | To | How |
 |---|---|---|
 | PC | Phone | Copy text on the PC, then touch the phone screen once. "Copied from PC" flashes. |
-| Phone | PC | Keys, then **Paste from phone**. Tap the box, tap Paste. It's pasted where the PC's cursor is. |
+| Phone | PC | Keys, then **Paste from phone**. Tap your phone's own **Paste** button when it appears. It's pasted where the PC's cursor is. |
 
 Only text syncs. Phone browsers let a page write the clipboard only right after a touch, and won't let it read the clipboard by itself, so each direction takes one tap.
 
@@ -206,7 +215,7 @@ flowchart LR
   G -- "WebRTC data channel" --> I
 ```
 
-The PC runs a small Go program, the agent. It captures the screen with FFmpeg, encodes it, preferably on the graphics chip, and streams it to the phone's browser over WebRTC. The page turns gestures into mouse and keyboard messages, and the agent plays them back with Windows SendInput. The page itself and the connection setup go over HTTP on port 8080.
+The PC runs a small Go program, the agent. It captures the screen with FFmpeg, encodes it, preferably on the graphics chip, and streams it to the phone's browser over WebRTC. The page turns gestures into mouse and keyboard messages, and the agent plays them back with Windows SendInput. The page itself and the connection setup go over HTTPS on port 8443. Plain HTTP on port 8080 only shows how to set up a phone.
 
 ### When the Wi-Fi gets worse
 
@@ -246,8 +255,8 @@ Pass these to `run.ps1`, `fingertip` or `Start Fingertip.cmd`.
 | `-fps` | `60` | Frame rate. 30 with the CPU encoder. |
 | `-output` | `0` | Which monitor to stream. `0` is the main one. |
 | `-awake` | off | Keep the PC awake while it's plugged in or a phone is connected. Off, the PC sleeps as usual. |
-| `-new-token` | | Unpair every phone and make a new QR code |
-| `-http`, `-udp` | `8080`, `8189` | Ports for the page and for video |
+| `-new-token` | | Unpair every phone |
+| `-https`, `-http`, `-udp` | `8443`, `8080`, `8189` | Ports for the app, the setup page and video |
 | `-ffmpeg` | | Path to `ffmpeg.exe`, if it isn't found on its own |
 
 ## Troubleshooting
@@ -255,8 +264,9 @@ Pass these to `run.ps1`, `fingertip` or `Start Fingertip.cmd`.
 | Problem | Fix |
 |---|---|
 | The phone says it can't reach the PC | Check both are on the same Wi-Fi. Fingertip refuses phones on another network, such as a guest network, a VPN or mobile data. Then check the Windows firewall allows `fingertip.exe` on Public networks, and that no Block rule exists for it. |
-| The icon worked before, but not now | Check the PC is on, signed in and not asleep, and that Fingertip is running. If the router gave the PC a new address, scan the QR code again. To avoid that, change the address in the link to your PC's name, such as `http://my-pc.local:8080/?k=...`, before you add it to the Home Screen. |
-| "This phone is not paired" | Scan the QR code again. With autostart on, type `fingertip` to see it. |
+| The icon worked before, but not now | Check the PC is on, signed in and not asleep, and that Fingertip is running. If the router gave the PC a new address, the icon points to the old one. Set it up from your PC's name instead, such as `http://my-pc.local:8080`, and the icon keeps working. |
+| The browser says the connection isn't private | The certificate isn't installed or trusted yet. Open `http://<your PC>:8080` and follow the steps. |
+| "Pair with your PC" appears again | This happens every 14 days, for safety, and after `-new-token`. You don't need to install the certificate again. Tap **Pair this phone** and click **Yes** on the PC. |
 | The phone shows "Tap to start" | The iPhone is in Low Power Mode, which stops video from starting on its own. Tap the button, or turn Low Power Mode off. |
 | Laggy, or the picture freezes | Move closer to the router, or try its other band (2.4 or 5 GHz) on the PC and the phone. Turn on **Stats for nerds** in Settings to see speed, loss and delay. |
 | A yellow dot in the corner | The Wi-Fi is weak, or the PC has lowered the quality to keep the picture smooth. It clears when the link improves. |
@@ -268,28 +278,32 @@ Pass these to `run.ps1`, `fingertip` or `Start Fingertip.cmd`.
 - Admin prompts (UAC) and the lock screen can't be controlled yet.
 - One phone at a time. A new connection replaces the old one.
 - One monitor at a time. `-output` picks which.
-- No audio yet. The clipboard syncs text only.
+- No audio yet: sound plays on the PC. The clipboard syncs text only.
 
 <details>
 <summary>Development</summary>
 
 ```text
 agent/
-  main.go              flags, HTTP server, pairing, QR code
+  main.go              flags, web servers, setup page, QR code
+  cert.go              the PC's own certificate for HTTPS
+  pairing.go           asks at the PC before a new phone may connect
   session.go           one phone connection (WebRTC)
   encoder.go           encoder choice, FFmpeg capture, switching, adaptive bitrate
   input_windows.go     mouse and keyboard via SendInput
   clipsync.go          clipboard sync
+  volume.go            the PC volume slider
   static.go            serves the phone page, compressed
   netguard.go          refuses devices outside the PC's network
   awake_windows.go     screen on when a phone connects, -awake
   web/                 the phone app (plain HTML, CSS, JS, no build step)
   cmd/probe/           a fake phone for smoke tests
+  cmd/hidden/          starts the agent without a window, for autostart
 run.ps1                install what's missing, build and run, autostart
 package.ps1            build the portable zip
 ```
 
-From `agent/`, `go run ./cmd/probe -key <key>` acts as a phone. It checks pairing, video and the control channel. Add `-full` to also check keyframe requests, the bitrate steps and clipboard sync. That run replaces the text on your PC clipboard. The key is in `%APPDATA%\Fingertip\config.json`.
+From `agent/`, `go run ./cmd/probe -key <key>` acts as a phone. It checks pairing, video and the control channel. Add `-full` to also check keyframe requests, the bitrate steps and clipboard sync. That run replaces the text on your PC clipboard. Add `-volume` to check the volume slider, which changes the volume for a moment. Run it once with `-pair` instead of `-key` and click Yes on the PC to get a key.
 
 [docs/STATUS.md](docs/STATUS.md) has the project status. [docs/phase0-latency-verdict.md](docs/phase0-latency-verdict.md) has the latency tests behind the design.
 

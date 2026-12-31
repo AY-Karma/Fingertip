@@ -32,7 +32,7 @@ html, body {
   text-align: center; font-size: 13px; color: #6b707b;
 }
 #screenOff[hidden] { display: none; }
-#btnScreen svg { display: block; }
+#btnScreen svg, #btnVol svg { display: block; }
 #tapStart {
   position: fixed; inset: 0; z-index: 3; border-radius: 0; background: rgba(0, 0, 0, .55);
   display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px;
@@ -63,6 +63,12 @@ html, body {
   bottom: calc(44px + var(--safe-b));
   overflow-x: auto; scrollbar-width: none; flex-wrap: nowrap;
 }
+#volume {
+  left: 50%; transform: translateX(-50%); bottom: calc(44px + var(--safe-b));
+  width: min(420px, calc(100vw - 16px - var(--safe-l) - var(--safe-r))); gap: 8px; padding: 6px 10px;
+}
+#vol { flex: 1; min-width: 0; height: 32px; margin: 0; accent-color: var(--accent); }
+#volText { min-width: 40px; text-align: right; font-size: 13px; font-variant-numeric: tabular-nums; }
 .bar::-webkit-scrollbar { display: none; }
 
 button {
@@ -73,7 +79,10 @@ button {
 button:active { background: var(--glass-hi); }
 button.on, button.armed { background: var(--accent); color: #fff; }
 button.sep { margin-left: 8px; }
-.bar button { font-size: 13px; }
+.bar button { font-size: 13px; position: relative; }
+/* Touches just above or below a small button still count for it. */
+.bar button::after, #handle::after { content: ""; position: absolute; inset: -6px -1px; }
+#handle::after { inset: -9px -9px 0; } /* not down: the Keys bar is there */
 .seg { display: flex; background: rgba(0,0,0,.35); border-radius: 10px; padding: 2px; }
 .seg button { min-height: 26px; padding: 3px 9px; }
 
@@ -87,7 +96,8 @@ button.sep { margin-left: 8px; }
     left: calc(8px + var(--safe-l)); right: calc(56px + var(--safe-r));
     transform: none; max-width: none; justify-content: space-between;
   }
-  #toolbar button { padding-left: 5px; padding-right: 5px; }
+  #toolbar { gap: 0; }
+  #toolbar button { padding-left: 4px; padding-right: 4px; font-size: 12px; }
   #handle { bottom: calc(12px + var(--safe-b)); }
 }
 
@@ -139,6 +149,8 @@ button.sep { margin-left: 8px; }
 .card input[type=range] { display: block; width: 100%; margin-top: 6px; accent-color: var(--accent); }
 .card input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--accent); }
 .help { color: var(--muted); font-size: 13px; line-height: 1.5; margin: 12px 0; }
+#pairCode { font-size: 44px; font-weight: 700; letter-spacing: 8px; text-align: center; font-variant-numeric: tabular-nums; }
+.row button:disabled { opacity: .5; }
 .help b { color: var(--text); font-weight: 600; }
 .row { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
 .row button { background: var(--glass-hi); }

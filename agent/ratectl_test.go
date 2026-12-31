@@ -118,3 +118,42 @@ func TestQualityFollowsBitrate(t *testing.T) {
 		}
 	}
 }
+
+// From the log of 2026-12-31: a full buffer with quick pings and nothing lost
+// took the quality down three steps without emptying the buffer.
+func TestFullBufferAloneKeepsQuality(t *testing.T) {
+	if i := runRate(quality{Pk: 500, Jb: 131, Rtt: 8, Kbps: 9000, Sent: 9000}, 30); i != 0 {
+		t.Errorf("went down to step %d", i)
+	}
+	if i := runRate(quality{Pk: 500, Ls: 10, Jb: 131, Rtt: 8, Kbps: 9000, Sent: 9000}, 30); i == 0 {
+		t.Error("ignored a full buffer with packets lost")
+	}
+}
+
+// The Wi-Fi is gone for 2 seconds (measured with a simulated gap). Before, that
+// took the quality from 20 to 3.6 Mbit/s.
+func TestShortGapKeepsQuality(t *testing.T) {
+	ladder := []encCfg{{20000, 60}, {14000, 60}, {10000, 60}, {7000, 60}, {5000, 60}, {3600, 60}}
+	gap := []quality{
+		{Pk: 552, Jb: 19, Rtt: 501, Kbps: 5042, Sent: 21644, Gap: 750},
+		{Rtt: 1507, Gap: 1750},
+		{Pk: 1729, Jb: 12, Rtt: 1, Fz: 1, Kbps: 15808},
+	}
+	ok := quality{Pk: 2200, Jb: 20, Rtt: 1, Kbps: 20000, Sent: 20000}
+	rc, now := rateCtl{upWait: 6, rtts: []float64{1}}, time.Now()
+	run := func(qs ...quality) {
+		for _, q := range qs {
+			now = now.Add(time.Second)
+			rc.update(q, ladder, false, now)
+		}
+	}
+	run(gap...)
+	run(ok, ok, ok)
+	if rc.idx != 0 {
+		t.Fatalf("one gap: on step %d", rc.idx)
+	}
+	run(gap...) // again within 10 seconds
+	if rc.idx == 0 {
+		t.Error("gap after gap should step down")
+	}
+}
