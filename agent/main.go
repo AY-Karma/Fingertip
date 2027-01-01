@@ -60,6 +60,10 @@ var (
 	flagAdaptive = flag.Bool("adaptive", true, "lower the bitrate automatically when the Wi-Fi struggles (-bitrate is the maximum)")
 	flagAwake    = flag.Bool("awake", false, "keep the PC from sleeping while it's plugged in or a phone is connected (off: Windows sleeps as usual)")
 	flagBackgrnd = flag.Bool("background", false, "started at sign-in without a window: log to %APPDATA%\\Fingertip\\agent.log")
+	flagWindow   = flag.Bool("window", false, "with -background: open Fingertip's window")
+	flagListen   = flag.String("listen", "", "only listen on this address, such as 127.0.0.1; for tests, as Windows Firewall has no say in it")
+	flagTask     = flag.String("task", "Fingertip", "name of the scheduled task behind \"Always ready\"; for tests")
+	flagAway     = flag.String("away", "", "reach this PC from anywhere through your own Tailscale network: on or off (remembered), or a port to use instead of 443")
 	flagNewToken = flag.Bool("new-token", false, "forget all paired phones")
 )
 
@@ -67,30 +71,75 @@ func main() {
 	flag.Parse()
 	initDPI()
 	if *flagBackgrnd {
+		if handOver() {
+			return
+		}
 		logToFile()
 	} else {
 		log.SetOutput(newConsoleLog(os.Stderr))
 	}
 	if err := checkFlags(); err != nil { // now, not when the first phone connects
-		log.Fatal(err)
+		giveUp(err.Error())
 	}
-	// Take the port first: a second copy stops here, before it touches the screen.
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", *flagHTTP))
-	if err != nil {
-		log.Fatalf("port %d busy (is another copy running?): %v", *flagHTTP, err)
-	}
-	secure, err := net.Listen("tcp", fmt.Sprintf(":%d", *flagHTTPS))
-	if err != nil {
-		log.Fatalf("port %d busy: %v", *flagHTTPS, err)
+	sig := make(chan os.Signal, 1)
+	// On Windows, SIGTERM is the window being closed, signing out or shutting down.
+	// All of them must let go of keys and buttons the phone holds.
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+
+	// Take the ports first: a second copy stops here, before it touches the screen.
+	ln, secure, err := listen(!flagSet("http"))
+	if err != nil && *flagBackgrnd && takenByFingertip() {
+		if *flagWindow && !openOther(3*time.Second) {
+			giveUp("Another copy of Fingertip is already running. Stop that one first, then open this one again.")
+		}
+		log.Printf("%v (another copy of Fingertip is running)", err)
+		return
 	}
 	ff := findFFmpeg()
-	if *flagBackgrnd { // nobody may be at the PC: be reachable first
-		go func() {
+	if !*flagBackgrnd {
+		if err != nil {
+			log.Fatal(err)
+		}
+		if ff == "" {
+			log.Fatal(noFFmpeg)
+		}
+	} else {
+		go runTray(func() {
+			select {
+			case sig <- os.Interrupt:
+			default: // already stopping
+			}
+		})
+		// The window explains what's wrong. Go on as soon as it's solved.
+		for last := ""; err != nil || ff == ""; ff = findFFmpeg() {
+			why := noFFmpeg
+			if err != nil {
+				why = err.Error()
+			}
+			if why != last {
+				log.Print(why)
+				last = why
+			}
+			status.Lock()
+			status.noFFmpeg, status.trouble = ff == "", true
+			status.Unlock()
+			select {
+			case <-sig:
+				return
+			case <-lookAgain:
+			case <-time.After(10 * time.Second):
+			}
+			if err != nil {
+				ln, secure, err = listen(false)
+			}
+		}
+		go func() { // nobody may be at the PC: be reachable first
 			if ensureEncoder(ff, false) == "" {
 				log.Print("can't capture the screen yet; trying again when a phone connects")
 			}
 		}()
-	} else if ensureEncoder(ff, true) == "" {
+	}
+	if !*flagBackgrnd && ensureEncoder(ff, true) == "" {
 		if want := strings.ToLower(*flagEncoder); want != "auto" {
 			log.Fatalf("encoder %s doesn't work on this PC right now (see above); leave out -encoder to let Fingertip pick one", want)
 		}
@@ -99,20 +148,24 @@ func main() {
 	dir := filepath.Join(os.Getenv("APPDATA"), "Fingertip")
 	ca, err := loadAuthority(dir)
 	if err != nil {
-		log.Fatalf("certificate: %v", err)
+		giveUp(fmt.Sprintf("certificate: %v", err))
 	}
 	pair, err := loadPairing(filepath.Join(dir, "devices.json"), *flagNewToken, askAtPC)
 	if err != nil {
-		log.Fatalf("paired phones: %v", err)
+		giveUp(fmt.Sprintf("paired phones: %v", err))
 	}
 	rtc := &rtcAPI{}
-	if _, err := rtc.get(); err != nil {
-		log.Fatal(err)
+	if *flagListen != "" { // the media port would be open to the network
+		log.Printf("only listening on %s, so phones can't connect", *flagListen)
+	} else if _, err := rtc.get(); err != nil {
+		if !*flagBackgrnd {
+			log.Fatal(err)
+		}
+		log.Print(err) // the window says which program is in the way; each connection tries again
 	}
 	if *flagAwake {
 		go keepAwake()
 	}
-	ips := lanIPs()
 
 	web, _ := fs.Sub(webFS, "web")
 	mux := http.NewServeMux()
@@ -136,7 +189,12 @@ func main() {
 			http.Error(w, why, http.StatusUnauthorized)
 			return
 		}
+		w.Header().Set("X-Pair-Days", pair.daysLeft(r.Header.Get("X-Pair-Key"))) // the phone offers to renew in time
 		handleOffer(w, r, rtc, ff)
+		noteOffer(w.Header(), r.Header.Get("X-Pair-Key"))
+		if screenLocked() {
+			visitors.lockedOut()
+		}
 	})
 
 	// Everything secret goes over HTTPS. Plain HTTP only explains how to set up a phone.
@@ -145,13 +203,111 @@ func main() {
 	server := func(h http.Handler) *http.Server {
 		return &http.Server{Handler: h, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, IdleTimeout: time.Minute, MaxHeaderBytes: 32 << 10}
 	}
-	srv := server(mux)
+	if err := startAway(dir, *flagAway, server, notePage(mux)); err != nil {
+		giveUp(fmt.Sprintf("away from home: %v", err))
+	}
+	srv := server(notePage(mux))
 	srv.TLSConfig = &tls.Config{GetCertificate: ca.certificate}
 	srv.ErrorLog = log.New(&refusals{}, "", 0)
-	go func() { log.Fatal(srv.ServeTLS(&localListener{Listener: secure}, "", "")) }()
-	plain := server(setupHandler(web, ca.cert.Raw, *flagHTTPS))
-	go func() { log.Fatal(plain.Serve(&localListener{Listener: ln})) }()
+	go func() { log.Fatal(srv.ServeTLS(&localListener{Listener: watchListener{secure}}, "", "")) }()
+	plain := server(notePage(setupLink(setupHandler(web, ca.cert.Raw, *flagHTTPS))))
+	go func() { log.Fatal(plain.Serve(&localListener{Listener: watchListener{ln}})) }()
 
+	status.Lock()
+	status.pair, status.ff, status.ready = pair, ff, true
+	status.noFFmpeg, status.trouble = false, false
+	status.Unlock()
+	if *flagBackgrnd {
+		time.AfterFunc(5*time.Second, func() { makeModel() }) // so the icon can say that something needs doing
+	} else {
+		printWelcome()
+	}
+
+	<-sig
+	log.Printf("shutting down")
+	closeCurrent("shutdown")
+	starting.Lock()
+}
+
+const noFFmpeg = "ffmpeg not found; install it (winget install Gyan.FFmpeg) or pass -ffmpeg C:\\path\\to\\ffmpeg.exe"
+
+// giveUp ends Fingertip with a reason. Without a terminal, a message box says it.
+func giveUp(why string) {
+	if *flagWindow {
+		messageBox(0, "Fingertip can't start:\n\n"+why, mbWarning)
+	}
+	log.Fatal(why)
+}
+
+// handOver returns true when another copy takes care of it. A copy that runs
+// already only has to open its window. And if "Always ready" is on, its task
+// should be the one to start Fingertip, or the task would try every minute.
+func handOver() bool {
+	plain := true
+	flag.Visit(func(f *flag.Flag) {
+		plain = plain && (f.Name == "window" || f.Name == "background" || f.Name == "task")
+	})
+	if findTray() != 0 {
+		if *flagWindow && !plain && *flagListen == "" { // or -new-token would seem to have worked
+			messageBox(0, "Fingertip is already running, so these options did nothing.\n\nChoose Stop Fingertip in its window first, then start it with them again.", mbWarning)
+		}
+		return !*flagWindow || openOther(0)
+	}
+	if !*flagWindow || !plain || !task().Get(ownPath()).On() {
+		return false
+	}
+	return task().Run() == nil && openOther(10*time.Second)
+}
+
+var sparePorts = []int{8081, 8082, 8090}
+
+// listen takes both ports. Port 8080 is a popular one, and only new phones need
+// it, by a code that names the port. So with spare, another one will do.
+func listen(spare bool) (ln, secure net.Listener, err error) {
+	ln, err = net.Listen("tcp", listenAddr(*flagHTTP))
+	if err != nil && spare && !takenByFingertip() {
+		for _, p := range sparePorts {
+			if other, e := net.Listen("tcp", listenAddr(p)); e == nil {
+				log.Printf("port %d busy, using %d to set up phones", *flagHTTP, p)
+				*flagHTTP, ln, err = p, other, nil
+				break
+			}
+		}
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("port %d busy (is another copy running?): %w", *flagHTTP, err)
+	}
+	if secure, err = net.Listen("tcp", listenAddr(*flagHTTPS)); err != nil {
+		ln.Close()
+		return nil, nil, fmt.Errorf("port %d busy: %w", *flagHTTPS, err)
+	}
+	return ln, secure, nil
+}
+
+func listenAddr(port int) string { return net.JoinHostPort(*flagListen, fmt.Sprint(port)) }
+
+func takenByFingertip() bool {
+	for _, port := range []int{*flagHTTP, *flagHTTPS} {
+		if pid := portOwner(6, port); pid != 0 && pid != processID && strings.EqualFold(filepath.Base(processPath(pid)), "fingertip.exe") {
+			return true
+		}
+	}
+	return false
+}
+
+// notePage tells the connection check that a phone opened a page.
+func notePage(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			visitors.openedPage(r.RemoteAddr)
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
+// printWelcome is for a copy started in a terminal. The others have the window.
+func printWelcome() {
+	ips := lanIPs()
 	fmt.Println()
 	fmt.Println("==================== Fingertip ====================")
 	if len(ips) == 0 {
@@ -170,25 +326,11 @@ func main() {
 			fmt.Printf("  other address: http://%s:%d  (%s)\n", ip.ip, *flagHTTP, ip.name)
 		}
 	}
+	for _, p := range findProblems(gatherFacts()) {
+		fmt.Printf("  ! %s. %s\n", p.Title, p.Text)
+	}
 	fmt.Println("  Use the Wi-Fi band (2.4 or 5 GHz) with the stronger signal. Ctrl+C to stop.")
 	fmt.Println("===================================================")
-
-	sig := make(chan os.Signal, 1)
-	// On Windows, SIGTERM is the window being closed, signing out or shutting down.
-	// All of them must let go of keys and buttons the phone holds.
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	if *flagBackgrnd {
-		go runTray(func() {
-			select {
-			case sig <- os.Interrupt:
-			default: // already stopping
-			}
-		})
-	}
-	<-sig
-	log.Printf("shutting down")
-	closeCurrent("shutdown")
-	starting.Lock()
 }
 
 // checkFlags finds settings that could never work.

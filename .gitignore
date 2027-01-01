@@ -3,3 +3,4 @@
 *.h264
 *.flv
 dist/
+agent/cmd/setup/box.bin

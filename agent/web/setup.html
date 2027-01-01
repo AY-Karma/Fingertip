@@ -32,19 +32,21 @@
   <p id="oldIcon" class="warn" hidden>Fingertip now uses a secure connection, so this Home Screen icon is out of date. Delete it, then open this address in Safari: <b id="here"></b></p>
   <p id="otherBrowser" class="warn" hidden>Open this page in <b>Safari</b> for step 1. Other iPhone browsers can't install certificates. Address: <b id="here2"></b></p>
 
+  <p id="away" hidden>Is <b>Tailscale</b> connected on this phone? Then skip the certificate steps and open <a id="awayLink"></a>. That address works at home and away.</p>
+
   <ol id="steps">
     <li>
       <h2>1. Get your PC's certificate</h2>
-      <p>Tap the button, then <b>Allow</b>. It's only good for home-network addresses, not for websites.</p>
+      <p>Tap the button, then <b>Allow</b><span class="ios"> and <b>Close</b></span>. It's only good for home-network addresses, not for websites.</p>
       <a class="btn" href="/fingertip.crt">Download certificate</a>
     </li>
     <li class="ios">
       <h2>2. Install it</h2>
-      <p>Open <b>Settings</b>, tap <b>Profile Downloaded</b> near the top, then <b>Install</b>.</p>
+      <p>Open the <b>Settings</b> app, tap <b>Profile Downloaded</b> near the top, then <b>Install</b>. Enter your passcode and tap <b>Install</b> until you see <b>Done</b>.</p>
     </li>
     <li class="ios">
       <h2>3. Turn on trust</h2>
-      <p>In Settings, go to <b>General → About → Certificate Trust Settings</b> (at the very bottom) and switch on <b>Fingertip on …</b>. Then come back here.</p>
+      <p>Still in Settings, go to <b>General → About → Certificate Trust Settings</b> (at the very bottom), switch on <b>Fingertip on …</b> and tap <b>Continue</b>. Then come back here. This page notices it by itself.</p>
     </li>
     <li class="android" hidden>
       <h2>2. Install it</h2>
@@ -78,6 +80,9 @@ async function check() {
   $('open').classList.remove('quiet');
 }
 const timer = setInterval(check, 2000);
+fetch('/away').then((r) => r.json()).then(({ url }) => {
+  $('awayLink').href = $('awayLink').textContent = url; $('away').hidden = !!standalone;
+}).catch(() => {}); // not turned on
 document.addEventListener('visibilitychange', check);
 check();
 </script>

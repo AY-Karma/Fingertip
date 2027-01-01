@@ -283,6 +283,7 @@ func TestAnswerUnchanged(t *testing.T) {
 	}
 	m, ir := &webrtc.MediaEngine{}, &interceptor.Registry{}
 	m.RegisterDefaultCodecs()
+	m.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{URI: playoutURI}, webrtc.RTPCodecTypeVideo) // ours, on purpose
 	want := lines(m, ir, webrtc.RegisterDefaultInterceptors(m, ir))
 	if got := lines(mediaSetup()); len(want) < 10 || !slices.Equal(got, want) {
 		t.Errorf("answer changed:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))

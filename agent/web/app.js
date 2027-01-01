@@ -27,6 +27,9 @@ let pairKey = store.get('key', '');
 if (location.search) history.replaceState(null, '', '/');
 const pairSheet = $('pairSheet'), btnPair = $('btnPair');
 let pairing = false;
+// This page came through the user's own Tailscale network (see tailscale.go).
+const viaTailscale = location.hostname.endsWith('.ts.net');
+const NO_PC = "Can't reach your PC. Is Fingertip running, and " + (viaTailscale ? 'is Tailscale connected on this phone and the PC?' : 'are you on the same Wi-Fi?');
 function needPairing(expired) {
   setStatus('');
   if (pairing || !pairSheet.hidden) return;
@@ -37,7 +40,32 @@ function needPairing(expired) {
     : app ? 'Your PC will ask if this phone may connect.'
     : 'First add Fingertip to your Home Screen: ' + homeScreenSteps() + '. Then open it from there and pair.<br><br>To use it in the browser instead, pair here.';
   btnPair.classList.toggle('primary', !!(app || expired));
+  pairSheetFor(false);
+}
+// The same sheet pairs a new phone and renews one before its 14 days are over.
+function pairSheetFor(renew) {
+  $('pairTitle').textContent = renew ? 'Renew pairing' : 'Pair with your PC';
+  btnPair.textContent = renew ? 'Renew' : 'Pair this phone';
+  $('btnPairLater').hidden = !renew;
   pairSheet.hidden = false;
+}
+const RENEW_DAYS = 5;
+let pairedUntil = 0; // 0: the PC hasn't said
+// offerRenewal asks while someone is likely near the PC to click Yes, so that the
+// time doesn't run out while the phone is away. Never away from home, and after a
+// "Later" not for a day.
+function offerRenewal(days, link) {
+  if (!(days > 0)) return;
+  pairedUntil = Date.now() + days * 864e5;
+  if (days > RENEW_DAYS || link !== 'home' || Date.now() - store.get('renewAsked', 0) < 864e5 || pairing || !pairSheet.hidden) return;
+  renewSheet();
+}
+const daysText = (ms) => { const d = Math.floor(ms / 864e5 + 0.05); return d < 1 ? 'less than a day' : d === 1 ? '1 day' : d + ' days'; };
+function renewSheet() {
+  resetTouch();
+  btnPair.classList.add('primary');
+  $('pairText').textContent = `Your PC lets this phone in for another ${daysText(pairedUntil - Date.now())}. Renew it now, while you're near the PC to click Yes, and it's good for 14 days again.`;
+  pairSheetFor(true);
 }
 async function pairNow() {
   if (pairing) return;
@@ -45,7 +73,7 @@ async function pairNow() {
   const say = (t) => { $('pairText').textContent = t; };
   say('Asking your PC…');
   try {
-    const r = await fetch('/pair', { method: 'POST', headers: { 'X-Pair-Id': 'new' } });
+    const r = await fetch('/pair', { method: 'POST', headers: { 'X-Pair-Id': 'new', 'X-Pair-Key': pairKey } });
     if (!r.ok) return say((await r.text()).trim());
     const { id, code } = await r.json();
     $('pairCode').textContent = code; $('pairCode').hidden = false;
@@ -57,16 +85,18 @@ async function pairNow() {
       if (a.state === 'waiting') continue;
       if (a.key) {
         pairKey = a.key; store.set('key', pairKey);
-        pairSheet.hidden = true; retry = 0; connect();
+        pairSheet.hidden = true; retry = 0;
+        connect(); // also when renewing: the PC drops the old key once the new one is used
         return;
       }
       break;
     }
     say("Your PC didn't allow it. Check that you clicked Yes, then try again.");
-  } catch { say("Can't reach your PC. Is Fingertip running, and are you on the same Wi-Fi?"); }
+  } catch { say(NO_PC); }
   finally { pairing = false; btnPair.disabled = false; $('pairCode').hidden = true; }
 }
 btnPair.onclick = pairNow;
+$('btnPairLater').onclick = () => { if (!pairing) { pairSheet.hidden = true; store.set('renewAsked', Date.now()); } };
 
 // ---------- status chip ----------
 let statusText = '', flashText = '', warnText = '', shownStatus = '', flashTimer = 0;
@@ -143,7 +173,10 @@ async function connect() {
     let m;
     try { m = JSON.parse(e.data); } catch { return; }
     if (!m) return;
-    if (m.t === 'cur') view.follow(m.x, m.y);
+    if (m.t === 'at') pointer.heard(m);
+    else if (m.t === 'shape') pointer.shape(m);
+    else if (m.t === 'nocur') pointer.reset(); // it's in the video after all
+    else if (m.t === 'cur') view.follow(m.x, m.y);
     else if (m.t === 'clip') clipFromPC(m);
     else if (m.t === 'vol') volFromPC(m);
     else if (m.t === 'taken') onTaken();
@@ -186,7 +219,7 @@ async function connect() {
     limit = setTimeout(() => req.abort(), OFFER_MS);
     const r = await fetch('/offer', {
       method: 'POST', signal: req.signal,
-      headers: { 'Content-Type': 'application/json', 'X-Pair-Key': pairKey, 'X-Screen': cfg.screen ? 'on' : 'off' },
+      headers: { 'Content-Type': 'application/json', 'X-Pair-Key': pairKey, 'X-Screen': cfg.screen ? 'on' : 'off', 'X-Cursor': 'on' /* this page draws the pointer */ },
       body: JSON.stringify(myPc.localDescription),
     });
     const problem = r.ok ? '' : (await r.text()).trim();
@@ -195,18 +228,20 @@ async function connect() {
     if (problem) { setStatus(noH264 ? "This browser can't play the PC's picture (H.264 video). Try another browser." : 'Your PC says: ' + problem); scheduleRetry(5000); return; }
     sessionId = r.headers.get('X-Session') || '';
     // The PC was restarted with a newer phone app: load it.
-    const build = r.headers.get('X-Build');
+    const build = r.headers.get('X-Build'), days = Number(r.headers.get('X-Pair-Days'));
+    S.link = r.headers.get('X-Link') || ''; // home, direct, relay or unknown
     if (build && appBuild && build !== appBuild) { teardown(true); location.reload(); return; }
     appBuild = appBuild || build;
     await myPc.setRemoteDescription(await r.json());
+    if (myPc === pc) offerRenewal(days, S.link);
     // The PC answered, but nothing gets through. Normally this takes well under a
     // second, and the browser itself takes half a minute to say so.
     if (myPc === pc) joinTimer = setTimeout(() => {
       if (!['new', 'connecting'].includes(myPc.connectionState)) return;
       setStatus("Your PC answers, but the connection is blocked. Allow Fingertip in the PC's firewall."); scheduleRetry();
-    }, 6000);
+    }, viaTailscale ? 12000 : 6000); // relayed connections take longer to find a way
   } catch (err) {
-    if (myPc === pc) { setStatus("Can't reach your PC. Is Fingertip running, and are you on the same Wi-Fi?"); scheduleRetry(); }
+    if (myPc === pc) { setStatus(NO_PC); scheduleRetry(); }
   } finally { clearTimeout(limit); }
 }
 
@@ -263,7 +298,7 @@ function teardown(leaving = false) {
   sessionId = '';
   if (offerReq) offerReq.abort();
   if (pc) { const old = pc; pc = null; try { old.close(); } catch {} }
-  dc = ptrDc = null; out.reset();
+  dc = ptrDc = null; out.reset(); pointer.reset();
   S.rtt = S.rttMax = S.weak = S.since = 0; S.pings = []; S.rate = null; S.stuck = 0; prevStats = null; speeds.length = 0;
 }
 
@@ -405,7 +440,7 @@ const view = {
     const s = Math.min(this.aw / vw, this.ah / vh);
     this.cw = vw * s; this.ch = vh * s;
     video.style.width = this.cw + 'px'; video.style.height = this.ch + 'px';
-    this.clamp(); this.apply(); placeHandle();
+    this.clamp(); this.apply(); pointer.draw(); placeHandle();
   },
   // Centre the picture in the safe area; when zoomed, pan only as far as keeps
   // the PC's edges reachable inside it.
@@ -419,6 +454,7 @@ const view = {
     const t = `translate(${this.px}px, ${this.py}px) scale(${this.z})`;
     if (t === this.shown) return; // e.g. the cursor moved but the view didn't have to
     video.style.transform = this.shown = t;
+    pointer.draw();
     const fit = this.z <= 1.01;
     if (btnFit.hidden !== fit) btnFit.hidden = fit;
     this.askCursor();
@@ -442,11 +478,12 @@ const view = {
   // Keep the PC cursor in view while zoomed in, and above the phone's keyboard:
   // you usually type where you last clicked. Otherwise only in Trackpad mode: in
   // Touch mode and Zoom mode you point at the picture yourself, and moving it under
-  // your finger sends taps and drags astray. The PC sends the position when asked.
+  // your finger sends taps and drags astray. A PC that shows the pointer in the video
+  // sends the position when asked.
   wants: false,
   askCursor() {
     const w = !zoomMode && (this.kb > 0 || (this.z > 1.01 && cfg.mode !== 'touch'));
-    if (w !== this.wants && isOpen()) { this.wants = w; send({ t: 'follow', d: w }); }
+    if (w !== this.wants && isOpen()) { this.wants = w; send({ t: 'follow', d: w }); if (w) pointer.follow(); }
   },
   follow(x, y) {
     if (!this.wants || gesture.pinching || (cfg.mode === 'touch' && gesture.kind)) return;
@@ -460,9 +497,12 @@ const view = {
   reset() { this.z = 1; this.clamp(); this.apply(); },
   setKeyboard(h) {
     if (h === this.kb) return;
-    this.kb = h; this.clamp(); this.apply(); this.askCursor();
+    this.kb = h; this.clamp(); this.apply(); this.askCursor(); pointer.follow();
   },
 };
+// The PC's mouse pointer (cursor.js).
+const pointer = new PointerView($('pointer'), () => ({ x: view.px, y: view.py, w: view.cw * view.z }), (x, y) => view.follow(x, y));
+
 // iOS in Low Power Mode refuses to start video without a tap, even muted. Show
 // our own start button then: the touch surface covers the one iOS draws.
 const tapStart = $('tapStart');
@@ -490,7 +530,7 @@ const out = {
   mx: 0, my: 0, wx: 0, wy: 0, raf: 0,
   n: 0, sure: 0, acts: 0, tx: 0, ty: 0, tu: 0, tw: 0, again: 0, // messages, last one sent surely, clicks and keys, totals, repeat timer
   at: null, puts: 0, fresh: false, // where Touch mode put the pointer: [x, y, count]
-  move(dx, dy) { if (!this.fresh) this.at = null; this.mx += dx; this.my += dy; this.kick(); },
+  move(dx, dy) { if (this.fresh) this.flush(); this.at = null; this.mx += dx; this.my += dy; this.kick(); },
   // put the pointer at a screen point (Touch mode). The count tells the PC a new one from a repeat.
   put(x, y) { const r = (v) => Math.round(v * 1e5) / 1e5, [nx, ny] = view.toPC(x, y); this.at = [r(nx), r(ny), ++this.puts]; this.fresh = true; this.kick(); },
   wheel(dx, dy) { this.wx += dx; this.wy += dy; this.kick(); },
@@ -503,20 +543,29 @@ const out = {
     const ix = Math.trunc(this.mx), iy = Math.trunc(this.my);
     const wx = Math.trunc(this.wx), wy = Math.trunc(this.wy);
     if (!(ix || iy || wx || wy || this.fresh)) return;
+    const at = this.fresh ? this.at : null;
     this.fresh = false;
     this.mx -= ix; this.my -= iy; this.wx -= wx; this.wy -= wy;
     if (!isOpen()) return;
     this.tx += ix; this.ty += iy; this.tu += wx; this.tw += wy;
-    this.n++; this.post(); this.repeat(2);
+    this.n++; this.post(); this.repeat(2); pointer.moved(this.n, ix, iy, at);
   },
-  totals() { return { t: 'p', n: this.n, c: this.acts, x: this.tx, y: this.ty, u: this.tu, w: this.tw, a: this.at || undefined }; },
-  post() {
-    if (!ptrDc || ptrDc.readyState !== 'open') return send(this.totals());
-    if (ptrDc.bufferedAmount < 400) put(ptrDc, this.totals()); // a stalled link: skip, don't pile up
+  totals(ask) { return { t: 'p', ask, n: this.n, c: this.acts, x: this.tx, y: this.ty, u: this.tu, w: this.tw, a: this.at || undefined }; },
+  post(ask) { // ask: the PC's answer is overdue
+    if (!ptrDc || ptrDc.readyState !== 'open') return send(this.totals(ask));
+    if (ptrDc.bufferedAmount < 400) put(ptrDc, this.totals(ask)); // a stalled link: skip, don't pile up
   },
   repeat(times) {
     clearTimeout(this.again);
     if (times) this.again = setTimeout(() => { this.post(); this.repeat(times - 1); }, 40);
+    else if (pointer.waiting) this.again = setTimeout(() => { if (pointer.waiting) { this.post(true); this.repeat(0); } }, 250); // a gap in the Wi-Fi
+  },
+  // The pointer must be where the user sees it before a click. Normally it is. But
+  // somebody may have moved the PC's mouse a moment ago, and the phone can't know yet.
+  aim() {
+    this.flush();
+    const p = cfg.mode === 'touch' ? null : pointer.here(); // Touch mode has just put it there
+    if (p) { this.at = [...p.map((v) => Math.round(v * 1e5) / 1e5), ++this.puts]; this.fresh = true; }
   },
   // Surely there before what comes next.
   settle() { this.flush(); if (this.n > this.sure && send(this.totals())) this.sure = this.n; },
@@ -527,7 +576,7 @@ let clickMods = [];
 function button(b, d) {
   if (d) endWord();
   if (d && mods.size) { clickMods = modList(); clickMods.forEach((vk) => send({ t: 'key', vk, d: true })); }
-  out.settle(); send({ t: 'btn', b, d }); // press and let go where the pointer ended up
+  out.aim(); out.settle(); send({ t: 'btn', b, d }); // press and let go where the pointer ended up
   if (!d && clickMods.length) { clickMods.forEach((vk) => send({ t: 'key', vk, d: false })); clickMods = []; clearMods(); }
 }
 function click(b) { button(b, true); button(b, false); }
@@ -1060,7 +1109,7 @@ function setScreen(on) {
   cfg.screen = on; store.set('screen', on);
   mark($('btnScreen'), on);
   $('btnZoom').hidden = !on; $('screenOff').hidden = on;
-  video.style.visibility = on ? '' : 'hidden';
+  video.style.visibility = on ? '' : 'hidden'; pointer.hide(!on);
   send({ t: 'screen', d: on });
   if (on) { if (video.srcObject) startVideo(); return; }
   if (zoomMode) setZoomMode(false);
@@ -1095,6 +1144,8 @@ $('btnSettings').onclick = () => {
   const a2 = $('a2hs');
   a2.hidden = !!navigator.standalone || matchMedia('(display-mode: standalone)').matches;
   a2.innerHTML = 'Tip: ' + homeScreenSteps() + ' to open Fingertip full screen, like an app.';
+  $('renewRow').hidden = !pairedUntil;
+  $('renewText').textContent = 'Paired for another ' + daysText(pairedUntil - Date.now());
   openSheet(sheet, kbdOpen ? null : sheet.firstElementChild); // an open keyboard stays open
 };
 $('sens').oninput = (e) => { cfg.sens = +e.target.value; store.set('sens', cfg.sens); };
@@ -1102,6 +1153,7 @@ $('scroll').oninput = (e) => { cfg.scroll = +e.target.value; store.set('scroll',
 $('showStats').onchange = (e) => { cfg.stats = e.target.checked; store.set('stats', cfg.stats); if (!cfg.stats) showStatsBox(false); }; // report() shows it
 $('btnReconnect').onclick = () => { closeSheet(sheet); retry = 0; connect(); };
 $('btnClose').onclick = () => closeSheet(sheet);
+$('btnRenew').onclick = () => { closeSheet(sheet); renewSheet(); };
 sheet.addEventListener('click', (e) => { if (e.target === sheet) closeSheet(sheet); });
 
 setMode(cfg.mode);

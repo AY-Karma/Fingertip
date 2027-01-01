@@ -12,6 +12,9 @@ package main
 // delivers its first frame (always a keyframe), then it is stopped. The picture
 // never pauses. It is also the way to a keyframe when the first way can't work:
 // on a still screen (no frames to turn into one) and on encoders not tested with it.
+//
+// Before any of that comes the brake (linkwatch.go): capturing fewer frames for as
+// long as packets have to wait. setBrake does it with a filter command too.
 
 import (
 	"context"
@@ -55,6 +58,9 @@ type encoder struct { // cfg is fixed, the rest guarded by the session's mu
 	stdin   io.Writer // takes keyframe requests; nil if this encoder can't
 	jumps   int       // keyframes asked for so far
 	started time.Time
+	mouse   bool      // the pointer is in the video (see cursor.go)
+	level   int       // of the brake, as last asked for
+	levelAt time.Time // when that was
 }
 
 func (e *encoder) kill() {
@@ -74,8 +80,73 @@ func (e *encoder) askKeyframe() bool {
 		return false
 	}
 	e.jumps++
-	_, err := fmt.Fprintf(e.stdin, "csetpts -1 expr PTS+%d/TB\n", e.jumps*3600)
+	name := "setpts"
+	if brakeWorks.Load() {
+		name = "setpts@clock"
+	}
+	_, err := fmt.Fprintf(e.stdin, "c%s -1 expr PTS+%d/TB\n", name, e.jumps*3600)
 	return err == nil
+}
+
+// How the brake works: a copy of each frame's time goes down a side branch that
+// ends in nothing, and is held up there. FFmpeg can't capture the next frame until
+// that is over. So unlike with dropping frames, the last change before the screen
+// goes still always gets through.
+//
+// brakeWorks is false if this FFmpeg can't do it (tryEncoder finds out) and on
+// encoders it isn't tested with. brakeOff is set if frames kept coming regardless
+// (brakeTest). The stream then runs as it did without a brake.
+var brakeWorks, brakeOff atomic.Bool
+
+func canBrake(kind string) bool { return kind == "nvenc" || kind == "x264" }
+func brakes(kind string) bool   { return canBrake(kind) && brakeWorks.Load() }
+
+// brakeExpr is the time until which a frame is held up. Off, that has always
+// passed. On, it's a fixed time after the frame before, so the first change after a
+// pause isn't held up at all.
+func brakeExpr(fps, level int) string {
+	if level == 0 {
+		return "PTS-1/TB"
+	}
+	return fmt.Sprintf("max(PTS,PREV_OUTPTS+%.4f/TB)", 1/(float64(fps)*brakeRates[level]))
+}
+
+func (e *encoder) setBrake(level int) {
+	if e != nil && e.stdin != nil && e.level != level {
+		e.level, e.levelAt = level, time.Now()
+		fmt.Fprintf(e.stdin, "csetpts@brake -1 expr %s\n", brakeExpr(e.cfg.fps, level))
+	}
+}
+
+// brakeTest counts frames while the brake is on.
+type brakeTest struct {
+	of     time.Time // the levelAt it is about
+	from   time.Time
+	frames int64
+	misses int // in a row
+}
+
+// failed says whether the brake has clearly had no effect, three times in a row.
+func (t *brakeTest) failed(e *encoder, frames int64, now time.Time) bool {
+	switch {
+	case e.level == 0:
+		t.of = time.Time{}
+	case !t.of.Equal(e.levelAt): // changed: give it time to take effect
+		t.of, t.from = e.levelAt, time.Time{}
+	case t.from.IsZero():
+		if now.Sub(e.levelAt) > 300*time.Millisecond {
+			t.from, t.frames = now, frames
+		}
+	case now.Sub(t.from) > 500*time.Millisecond:
+		fps := float64(frames-t.frames) / now.Sub(t.from).Seconds()
+		if fps > 1.6*float64(e.cfg.fps)*brakeRates[e.level] {
+			t.misses++
+		} else {
+			t.misses = 0
+		}
+		t.from, t.frames = now, frames
+	}
+	return t.misses >= 3
 }
 
 // The PC's video encoder, picked once, at startup: the first of these that works.
@@ -88,13 +159,13 @@ var encoderKinds = []struct{ id, label string }{
 	{"x264", "CPU (x264, uses more CPU)"},
 }
 
-func ffmpegArgs(kind string, c encCfg) []string {
-	return ffmpegArgsFor(kind, c, []string{
+func ffmpegArgs(kind string, c encCfg, mouse bool) []string {
+	return ffmpegArgsFor(kind, c, mouse, brakes(kind), []string{
 		// FLV is length-prefixed, so each frame is forwarded the moment it is complete.
 		"-flush_packets", "1", "-flvflags", "no_duration_filesize", "-f", "flv", "pipe:1"})
 }
 
-func ffmpegArgsFor(kind string, c encCfg, output []string) []string {
+func ffmpegArgsFor(kind string, c encCfg, mouse, brake bool, output []string) []string {
 	rate := strconv.Itoa(c.kbps) + "k"
 	// VBV of one frame (e.g. 20 Mbit/s @ 60 fps = 333 kbit) keeps every frame about
 	// the same size, so Wi-Fi never sees bursts.
@@ -105,11 +176,23 @@ func ffmpegArgsFor(kind string, c encCfg, output []string) []string {
 	gop := strconv.Itoa(max(*flagGOP, 30))
 	cq, colour := c.quality()
 	rc := []string{"-b:v", rate, "-maxrate", rate, "-bufsize", buf, "-bf", "0"}
-	a := []string{"-hide_banner", "-loglevel", "warning", "-stats_period", "0.05",
-		"-fflags", "nobuffer", "-probesize", "32", "-analyzeduration", "0",
-		// dup_frames=0: when nothing on screen changes, no frames are captured,
-		// encoded or sent, so a still desktop costs almost nothing.
-		"-f", "lavfi", "-i", fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=1:dup_frames=0", *flagOutput, c.fps)}
+	// dup_frames=0: when nothing on screen changes, no frames are captured,
+	// encoded or sent, so a still desktop costs almost nothing.
+	grab := fmt.Sprintf("ddagrab=output_idx=%d:framerate=%d:draw_mouse=%d:dup_frames=0", *flagOutput, c.fps, pick(mouse, 1, 0))
+	a := []string{"-hide_banner", "-loglevel", "warning", "-stats_period", "0.05"}
+	toCPU := "" // frames come back from the GPU to the CPU
+	if kind == "x264" {
+		toCPU = ",hwdownload,format=bgra,format=yuv420p"
+	}
+	if brake {
+		a = append(a, "-filter_complex", grab+",split[v][t];[v]setpts@clock=PTS"+toCPU+"[o];"+
+			"[t]setpts@brake='PTS-gt(N,0)/TB',realtime=limit=100000,nullsink", "-map", "[o]")
+	} else {
+		a = append(a, "-fflags", "nobuffer", "-probesize", "32", "-analyzeduration", "0", "-f", "lavfi", "-i", grab)
+		if canAskKeyframe(kind) {
+			a = append(a, "-vf", "setpts=PTS"+toCPU)
+		}
+	}
 	switch kind {
 	case "nvenc": // takes the captured GPU frames directly
 		// The next preset takes 1.2 ms more per frame. On the lower steps it wins that
@@ -119,7 +202,7 @@ func ffmpegArgsFor(kind string, c encCfg, output []string) []string {
 		if c.kbps <= 5000 {
 			preset = "p2"
 		}
-		a = append(a, "-vf", "setpts=PTS", "-c:v", "h264_nvenc", "-preset", preset, "-tune", "ull", "-zerolatency", "1", "-delay", "0", "-bf", "0", "-profile:v", "baseline")
+		a = append(a, "-c:v", "h264_nvenc", "-preset", preset, "-tune", "ull", "-zerolatency", "1", "-delay", "0", "-bf", "0", "-profile:v", "baseline")
 		// Aim for a quality, with the bitrate as the ceiling: each frame costs only
 		// what changed on screen. A constant bitrate spent 20 Mbit/s on a blinking
 		// caret, and still showed a new window blurry at first.
@@ -138,9 +221,8 @@ func ffmpegArgsFor(kind string, c encCfg, output []string) []string {
 			"-c:v", "h264_qsv", "-preset", "veryfast", "-look_ahead", "0", "-async_depth", "1")
 		a = append(a, rc...)
 		a = append(a, "-g", gop, "-profile:v", "baseline", "-int_ref_type", "1", "-int_ref_cycle_size", gop)
-	case "x264": // frames come back from the GPU to the CPU
-		a = append(a, "-vf", "setpts=PTS,hwdownload,format=bgra,format=yuv420p",
-			"-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-bf", "0", "-profile:v", "baseline")
+	case "x264":
+		a = append(a, "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-bf", "0", "-profile:v", "baseline")
 		// Same idea as NVENC above. x264's scale sits about 10 lower for the same
 		// look, and its colour needs a third of the extra.
 		a = append(a, "-crf", strconv.Itoa(cq-10), "-x264-params", fmt.Sprintf("chroma-qp-offset=%d", colour/3), "-maxrate", rate, "-bufsize", buf, "-g", "36000")
@@ -192,10 +274,22 @@ func pickEncoder(ff string, nudged bool) string {
 
 var errNoFrame = errors.New("the capture gave no picture within 10 s")
 
+// tryEncoder also finds out whether the brake can be used.
 func tryEncoder(ff, kind string) error {
+	if canBrake(kind) {
+		err := tryArgs(ff, kind, true)
+		brakeWorks.Store(err == nil)
+		if err == nil || !strings.Contains(err.Error(), "filter") || strings.Contains(err.Error(), "ddagrab") {
+			return err
+		}
+	}
+	return tryArgs(ff, kind, false)
+}
+
+func tryArgs(ff, kind string, brake bool) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	args := ffmpegArgsFor(kind, encCfg{4000, 30}, []string{"-frames:v", "1", "-f", "null", "-"})
+	args := ffmpegArgsFor(kind, encCfg{4000, 30}, true, brake, []string{"-frames:v", "1", "-f", "null", "-"})
 	out, err := exec.CommandContext(ctx, ff, args...).CombinedOutput()
 	if err != nil && ctx.Err() != nil {
 		return errNoFrame
@@ -396,7 +490,7 @@ func (s *session) startLocked(why string) {
 	if s.screenOff {
 		return // setScreen starts it when the picture is wanted again
 	}
-	e := &encoder{cfg: s.wantCfg}
+	e := &encoder{cfg: s.wantCfg, mouse: s.mouseInVideo}
 	s.next = e
 	s.lastSwitch = time.Now()
 	go s.launch(e, why)
@@ -438,7 +532,7 @@ func (s *session) launch(e *encoder, why string) {
 		start = s.start
 	}
 	starting.RLock()
-	cmd, stdin, out, err := start(s.ff, ffmpegArgs(s.enc, e.cfg), canAskKeyframe(s.enc), &prefixWriter{p: fmt.Sprintf("[s%d ffmpeg] ", s.id)})
+	cmd, stdin, out, err := start(s.ff, ffmpegArgs(s.enc, e.cfg, e.mouse), canAskKeyframe(s.enc), &prefixWriter{p: fmt.Sprintf("[s%d ffmpeg] ", s.id)})
 	starting.RUnlock()
 	if err != nil {
 		log.Printf("[s%d] ffmpeg: %v", s.id, err)
@@ -554,6 +648,8 @@ func (s *session) onFrame(e *encoder, au []byte) {
 	switched := false
 	if s.next == e && !s.closed {
 		old, s.live, s.next, switched = s.live, e, nil, true
+		s.brake.full = min(s.brake.full, float64(e.cfg.kbps))
+		e.setBrake(s.brake.level)
 		if s.wantCfg != e.cfg { // the target moved while this one was starting
 			s.startLocked("catching up")
 		}
@@ -677,6 +773,38 @@ type quality struct {
 	Gap  float64 `json:"gap"`  // time since the last packet came in, ms
 	Ts   uint32  `json:"ts"`   // RTP time of the frame on the phone's screen, 0 if unknown
 	Sent float64 `json:"-"`    // video rate the PC sent in that time
+
+	Watched bool    `json:"-"` // the brake and fit deal with delay (linkwatch.go)
+	Braked  bool    `json:"-"` // fewer frames are captured now
+	Room    float64 `json:"-"` // what the link was seen to carry, kbit/s; 0: unknown
+}
+
+// onLink is called several times a second while the stream runs (see linkwatch.go).
+func (s *session) onLink(v linkView) {
+	s.mu.Lock()
+	if s.closed || s.live == nil || len(s.ladder) < 2 || !brakes(s.enc) || brakeOff.Load() {
+		s.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	s.linkSeen = now
+	below := s.brake.update(v, float64(s.live.cfg.kbps), now)
+	s.live.setBrake(s.brake.level)
+	why := ""
+	if s.next == nil && now.Sub(s.lastSwitch) > time.Second {
+		why = s.rc.fit(below, v, s.ladder, now)
+	}
+	cfg := s.ladder[s.rc.idx]
+	if s.brakeTest.failed(s.live, s.frames.Load(), now) {
+		log.Printf("[s%d] the encoder doesn't slow down when asked; doing without that", s.id)
+		brakeOff.Store(true)
+		s.live.setBrake(0)
+		s.brake = brake{}
+	}
+	s.mu.Unlock()
+	if why != "" {
+		s.switchEncoder(cfg, why)
+	}
 }
 
 func (s *session) onQuality(q quality) {
@@ -692,12 +820,36 @@ func (s *session) onQuality(q quality) {
 	}
 	s.sentBefore, s.lastReport = sent, now
 	settling := s.next != nil || time.Since(s.lastSwitch) < 2*time.Second
+	q.Room = s.brake.room(now)
+	q.Braked, q.Watched = s.brake.level > 0, !s.linkSeen.IsZero() && !brakeOff.Load() && now.Sub(s.linkSeen) < 2*time.Second
 	why := s.rc.update(q, s.ladder, settling, time.Now())
 	cfg := s.ladder[s.rc.idx]
 	s.mu.Unlock()
 	if why != "" {
 		s.switchEncoder(cfg, why)
 	}
+}
+
+// fit goes straight to the step that a link of this speed carries, if any.
+func (rc *rateCtl) fit(below float64, v linkView, ladder []encCfg, now time.Time) string {
+	if below <= 0 || rc.idx == len(ladder)-1 {
+		return ""
+	}
+	from := rc.idx
+	for rc.idx++; rc.idx < len(ladder)-1 && float64(ladder[rc.idx].kbps) > below; {
+		rc.idx++
+	}
+	rc.stepped(from, now)
+	return fmt.Sprintf("Wi-Fi too slow: it carries %.1f Mbit/s, delay +%.0f ms", below/850, v.queue)
+}
+
+// stepped notes that the quality went down from this step.
+func (rc *rateCtl) stepped(from int, now time.Time) {
+	rc.bad, rc.goodBusy = 0, 0
+	if now.Sub(rc.lastUp) < 20*time.Second { // that step up was too much: wait longer next time
+		rc.upWait, rc.tooMuch = min(rc.tried*2, 120), from
+	}
+	rc.lastDown = now
 }
 
 func (rc *rateCtl) update(q quality, ladder []encCfg, settling bool, now time.Time) string {
@@ -738,6 +890,10 @@ func (rc *rateCtl) update(q quality, ladder []encCfg, settling bool, now time.Ti
 	if !busy {
 		queue, q.Jb = 0, 0
 	}
+	good := loss < 0.01 && nack < 0.02 && queue < 20 && q.Jb < 80 && !q.Braked
+	if q.Watched { // delay is dealt with already, and sooner
+		queue, q.Jb = 0, min(q.Jb, 200)
+	}
 	// The phone also counts a freeze when a still screen simply sends no frames for
 	// a moment. It only means trouble together with resends, loss or delay.
 	froze := q.Fz > 0 && (loss > 0.01 || nack > 0.01 || queue > 40)
@@ -751,7 +907,7 @@ func (rc *rateCtl) update(q quality, ladder []encCfg, settling bool, now time.Ti
 	held := q.Jb > 120 && (queue > 40 || loss > 0.01 || nack > 0.02)
 	severe := loss > 0.12 || (long && full)
 	bad := severe || long || loss > 0.03 || nack > 0.08 || (queue > 40 && q.Rtt > 50) || held || froze
-	good := loss < 0.01 && nack < 0.02 && queue < 20 && q.Jb < 80 && !froze
+	good = good && !froze
 	if settling { // a switch is under way; judge the new setting once it's running
 		rc.bad, rc.goodBusy = 0, 0
 		return ""
@@ -775,11 +931,7 @@ func (rc *rateCtl) update(q quality, ladder []encCfg, settling bool, now time.Ti
 				rc.idx++
 			}
 		}
-		rc.bad = 0
-		if now.Sub(rc.lastUp) < 20*time.Second { // that step up was too much: wait longer next time
-			rc.upWait, rc.tooMuch = min(rc.tried*2, 120), from
-		}
-		rc.lastDown = now
+		rc.stepped(from, now)
 		return fmt.Sprintf("Wi-Fi struggling: loss %.1f%%, resends %.1f%%, delay +%.0f ms, buffer %.0f ms, freezes %.0f",
 			loss*100, nack*100, queue, q.Jb, q.Fz)
 	}
@@ -795,9 +947,21 @@ func (rc *rateCtl) update(q quality, ladder []encCfg, settling bool, now time.Ti
 	if rc.idx-1 > rc.tooMuch { // below the step that failed there's no reason to wait long
 		wait = min(wait, 6)
 	}
+	// Seen to have room for more, or not even for the next step.
+	next := rc.idx - 1
+	if q.Room > 0 && rc.idx > 0 {
+		if float64(ladder[next].kbps) > 0.9*q.Room {
+			wait = max(wait, 30)
+		} else if next > rc.tooMuch && float64(ladder[next].kbps) < 0.6*q.Room {
+			wait = min(wait, 2)
+			for next > rc.tooMuch+1 && float64(ladder[next-1].kbps) < 0.6*q.Room {
+				next--
+			}
+		}
+	}
 	if rc.idx > 0 && rc.goodBusy >= float64(wait) {
 		rc.tried = rc.upWait
-		rc.idx--
+		rc.idx = next
 		rc.goodBusy = 0
 		rc.lastUp = now
 		if rc.idx <= rc.tooMuch && now.Sub(rc.lastDown) > time.Minute {

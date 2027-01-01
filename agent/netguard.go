@@ -32,6 +32,8 @@ func localPrefixes() []netip.Prefix {
 			continue // isLocal always allows these
 		case ip.Is4() && !ip.IsPrivate():
 			continue // a public IPv4 subnet is the provider's, not the home's
+		case tsRange6.Contains(ip):
+			continue // a Tailscale network isn't the home's either (tailscale.go)
 		case ip.Is6():
 			bits = 64 // a home network is a /64; Windows can report single addresses as /128
 		}

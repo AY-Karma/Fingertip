@@ -1,6 +1,6 @@
 # Fingertip: status and handoff
 
-_Last updated 2026-12-31._ Read this first when you pick up the project.
+_Last updated 2027-01-01._ Read this first when you pick up the project.
 
 ## The goal
 The user's iPhone controls this Windows 11 laptop (Lenovo Legion 82JU, RTX 3060 Laptop GPU) over home Wi-Fi. The laptop screen is mirrored on the phone and touches act on the laptop. General desktop use, **1440p only** (don't propose lower-resolution tests). The user has **no Mac**, so there's no native iOS app. The phone side is a Safari home-screen web app.
@@ -72,7 +72,7 @@ The user's iPhone controls this Windows 11 laptop (Lenovo Legion 82JU, RTX 3060 
   - **Keyframe on demand** (`askKeyframe`, NVENC and x264): a `setpts` command typed into FFmpeg's stdin jumps the stream clock an hour, which trips `-force_key_frames`. Recovery 690 → 111 ms, with no second encoder. A still screen, a failure or another encoder uses make-before-break as before.
   - **Phone page** (`static.go`): pre-compressed with ETags. First open 45 → 17 KB, later opens 0.6 KB. Text on the page is only redrawn when it changes.
   - **Agent:** frames are converted in place, only the two WebRTC interceptors a sender needs are loaded, and memory goes back to Windows 30 s after a session (70 → 51 MB). The exe is 12.5 MB (was 17.9).
-  - **Tried and dropped:** drawing the pointer on the phone. FFmpeg sends a frame on every pointer move even with `draw_mouse=0`, so it saves nothing, and the pointer would run ahead of a window being dragged.
+  - **Tried and dropped (reversed on 2027-01-01, see below):** drawing the pointer on the phone. FFmpeg sends a frame on every pointer move even with `draw_mouse=0`, so it saves nothing, and the pointer would run ahead of a window being dragged.
   - **Frame timestamps** (`writeFrame`, `TestFrameTimes`): each frame was stamped with the gap before the previous one. After a pause the phone held moving frames too long. A model of libwebrtc's timing puts it at about 186 → 24 ms when scrolling after typing; measure it on the iPhone.
   - **Rate control** counts loss over at least 300 packets, so a few lost packets on a nearly still screen no longer lower the quality.
   - **First picture** comes about 40 ms sooner (533 → 494 ms): the encoder starts before the handshake.
@@ -95,7 +95,7 @@ The user's iPhone controls this Windows 11 laptop (Lenovo Legion 82JU, RTX 3060 
   - **Short gap in the Wi-Fi:** the connection is kept (`rideOut` in `app.js`; the agent closes on "failed", about 9 s, no longer on "disconnected"). Picture back after a 4 s gap: 8.1 -> 4.1 s; after 7 s: 7.8 -> 7.1 s. Keys and buttons are released at "disconnected", and new clicks are dropped while disconnected.
   - **Rate control:** a gap (`gap`: nothing arrives at all) is waited out; before, 2 s without Wi-Fi took the quality from 20 to 2.4-3.6 Mbit/s. A full buffer alone no longer lowers it either.
   - **Connecting:** a first retry after 250 ms, a retry when the phone is back online, a 6 s limit after the answer, data channel resends at least every second.
-  - **Tried and dropped:** capping the browser's buffer with the playout-delay header (60 ms on a jittery link: lag p95 79 -> 139 ms, freezes 1 -> 8). This also answers the "next to try" above.
+  - **Tried and dropped (a delay of exactly 0 works, see 2027-01-01):** capping the browser's buffer with the playout-delay header (60 ms on a jittery link: lag p95 79 -> 139 ms, freezes 1 -> 8). This also answers the "next to try" above.
 - **Hill climb (2026-12-31).** One change at a time on the simulated link, kept only if it won again and hurt nothing. Not measured on the iPhone.
   - **Kept, Touch mode drags on `ptr`** (now `out.put`, `A` in `pointer.go`): at 8% loss, longest freeze 132-203 -> 57 ms, lag p99 75-99 -> 22 ms; the drop spot is still exact, as it goes over `ctl` before the release.
   - **Kept, cursor feed only when zoomed in** in Trackpad mode (`follow`): 37 -> 0-7 packets a second otherwise, while the mouse moves.
@@ -147,7 +147,14 @@ The user's iPhone controls this Windows 11 laptop (Lenovo Legion 82JU, RTX 3060 
   - **Taps:** up to 350 ms in Trackpad mode (was 250, and nothing happened up to 450). Not a tap: touching to stop a glide, a second finger during a move, a third while scrolling.
   - **Not done on purpose:** tap, then drag to grab, as on laptops. The first tap already clicked, so on a title bar it would become a double-click and maximise the window.
 
+- **2027-01-01, four pieces merged in the working folder. None tried on the iPhone; not committed when this was written.**
+  - **Pointer drawn on the phone** (`cursor.go`, `web/cursor.js`). The gain is delay, not data. The video has no pointer when the page sends `X-Cursor: on`; old pages, or a pointer that can't be read, keep it in the video. The phone adds its unconfirmed moves to the PC's last word (`at` on `ptr`); the PC speaks only when that's wrong, plus about 2 confirmations a second. A Trackpad click first sends the place the phone showed. Simulated, headless Edge, finger to pointer, median: 100 -> 7 ms on a good link, 242 -> 7 ms with 150 ms added; longest freeze in a 1 s gap 950 -> 38 ms. Known: it runs ahead of a dragged window, the busy pointer doesn't spin, display scaling and a second monitor are untested.
+  - **Weak Wi-Fi** (`linkwatch.go`). TWCC feedback shows a queue in about 0.2 s and the link's real speed. The agent first captures fewer frames live (30, 20, 12, 5 fps: a side branch in FFmpeg's filter graph holds up the next capture), then steps straight below the measured speed. NVENC and x264 only; AMD and Intel run as before. Playout delay 0/0 makes the browser show frames at once; without it one keyframe kept its buffer at 100-400 ms. Simulated: 40 -> 6 -> 40 Mbit/s, pictures over 150 ms late 17% -> 2%; steady 4 Mbit/s, longest freeze 9 s -> 0.2 s; good link, lag 50 -> 4 ms. Cost: less even motion on jittery links (to undo: the `playoutURI` registration in `session.go`). Pausing FFmpeg's pipe doesn't work as a brake, and `framestep` can lose the last change before a still screen. Not done: pacing, 1080p steps (resizing on the CPU took 8% of the PC against 0.3%; the user's floor is 1080p).
+  - **Setup file, window and connection check** (`cmd/setup`, `window_windows.go`, `checks.go`, `facts_windows.go`). `package.ps1` builds `dist\Fingertip-Setup.exe` (per user, no admin) and the zip, with a pinned FFmpeg 9.1. The window is native Win32, so no website or phone can reach it. For trials: `Fingertip-Setup.exe -test-root <folder>`, and run the agent with `-listen 127.0.0.1 -task FingertipTest` and other ports. **Tests must stay on loopback:** listening on all addresses made Windows Firewall add rules for a test program. Not tried: a real install, the firewall buttons, Windows 10.
+  - **Away from home** (`tailscale.go`). Private Tailscale Serve as a child process, off by default, with TCP video as the fallback because Safari may send WebRTC's UDP past Tailscale. Switch in the window or `-away on`. Renewing a pairing still takes a Yes at the PC. Tested only with a fake Tailscale. A page on a public host that connects without a certificate worked as a prototype and was rejected: whoever controls the host would control the page.
+
 ## Pending / not yet verified
+0. **The 2027-01-01 work on the iPhone:** pointer feel and clicks, smoothness on 2.4 GHz, a real install, and Away from home on mobile data.
 0. **The 2026-12-22 rounds, on the PC and the iPhone:**
    - On the PC: `probe -full`, `-screen` and `-touch`; `-output 1` with a second monitor, including one that's still, on the left or scaled differently; long text and Ctrl+C on a non-Latin layout; the clipboard both ways; selecting text in the console while streaming; closing the window while a key is held; `run.ps1`, `package.ps1` and `autostart on`; a UAC prompt or lock screen during a session; a Wi-Fi adapter reset.
    - `-output 0` counts as the primary monitor, while FFmpeg takes the first output of the first graphics card. Check they are the same with two monitors.

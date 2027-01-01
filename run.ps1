@@ -149,7 +149,8 @@ if ($go) {
 if ($autostart -eq 'on') {
   Enable-Autostart $ff $rest
   Write-Host 'Autostart is on. Fingertip runs hidden now and after every sign-in.'
-  Write-Host 'Tap the Fingertip icon on your phone to connect. To stop: fingertip autostart off'
+  Write-Host 'Tap the Fingertip icon on your phone to connect. Click the icon by the clock for the QR code, paired phones and help.'
+  Write-Host 'To stop: fingertip autostart off'
   return
 }
 

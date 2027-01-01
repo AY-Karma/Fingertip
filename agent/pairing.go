@@ -27,6 +27,9 @@ type device struct {
 	Name  string    `json:"name"`
 	Hash  string    `json:"hash"` // SHA-256 of its key
 	Added time.Time `json:"added"`
+	// The key this one renews. It stops working once the new one is used, not
+	// before: the answer with the new key can get lost on its way to the phone.
+	Renews string `json:"renews,omitempty"`
 }
 
 type pairing struct {
@@ -42,6 +45,7 @@ type pairing struct {
 
 type pairReq struct {
 	id, code, name string
+	renews         string // the hash of the key the phone has now, if it's paired
 	state          string // waiting, allowed or refused
 	done           time.Time
 }
@@ -87,12 +91,40 @@ func (p *pairing) check(key string) (ok, expired bool) {
 	h := hashKey(key) // comparing hashes gives nothing away about the key
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	for _, d := range p.devices {
-		if d.Hash == h {
-			return !d.expired(), d.expired()
+	i := slices.IndexFunc(p.devices, func(d device) bool { return d.Hash == h })
+	if i < 0 {
+		return false, false
+	}
+	if p.devices[i].expired() {
+		return false, true
+	}
+	if old := p.devices[i].Renews; old != "" {
+		p.devices[i].Renews = ""
+		p.devices = slices.DeleteFunc(p.devices, func(d device) bool { return d.Hash == old })
+		if err := p.save(); err != nil {
+			log.Printf("could not save that a pairing was renewed: %v", err)
 		}
 	}
-	return false, false
+	return true, false
+}
+
+// daysLeft is how long key still works, in days, for the phone.
+//
+// Renewing takes a Yes at the PC, like pairing. A phone that renews itself while
+// it's at home would never have to ask again, and neither would one that was
+// stolen or whose key was copied. So the phone only reminds its owner while they
+// are near the PC, and a renewed pairing lasts 14 days again. Somebody who is
+// away for longer than that is locked out until someone at the PC clicks Yes.
+func (p *pairing) daysLeft(key string) string {
+	h := hashKey(key)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, d := range p.devices {
+		if d.Hash == h {
+			return fmt.Sprintf("%.2f", (pairedFor-time.Since(d.Added)).Hours()/24)
+		}
+	}
+	return "0"
 }
 
 func randomHex(n int) string {
@@ -132,13 +164,21 @@ func (p *pairing) start(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("The last request wasn't allowed. Try again in %d seconds.", int(wait.Seconds())+1), http.StatusTooManyRequests)
 		return
 	}
+	renews := "" // a phone that is paired now and wants to stay so
+	if h := hashKey(r.Header.Get("X-Pair-Key")); slices.ContainsFunc(p.devices, func(d device) bool { return d.Hash == h && !d.expired() }) {
+		renews = h
+	}
 	n, _ := rand.Int(rand.Reader, big.NewInt(10000))
-	q := &pairReq{id: randomHex(16), code: fmt.Sprintf("%04d", n), name: phoneKind(r.UserAgent()), state: "waiting"}
+	q := &pairReq{id: randomHex(16), code: fmt.Sprintf("%04d", n), name: phoneKind(r.UserAgent()), state: "waiting", renews: renews}
 	p.req = q
 	addr, _, _ := net.SplitHostPort(r.RemoteAddr)
 	log.Printf("pairing: %s at %s asks", q.name, addr)
+	name, from := q.name, whereFrom(r)
+	if renews != "" {
+		name += ", already paired, wants another 14 days"
+	}
 	go func() {
-		ok := p.ask(q.name, addr, q.code)
+		ok := p.ask(name, from, q.code)
 		p.mu.Lock()
 		defer p.mu.Unlock()
 		q.done = time.Now()
@@ -167,7 +207,7 @@ func (p *pairing) collect(w http.ResponseWriter, id string) {
 	if q.state == "allowed" {
 		key := randomHex(32)
 		p.devices = slices.DeleteFunc(p.devices, device.expired)
-		p.devices = append(p.devices, device{q.name, hashKey(key), time.Now()})
+		p.devices = append(p.devices, device{q.name, hashKey(key), time.Now(), q.renews})
 		if err := p.save(); err != nil {
 			log.Printf("could not save the paired phone (%v); it must pair again after a restart", err)
 		}

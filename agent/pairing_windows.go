@@ -16,7 +16,7 @@ func askAtPC(name, addr, code string) bool {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	text, _ := windows.UTF16PtrFromString(fmt.Sprintf(
-		"A new device wants to use this PC.\n\nCode on the device:  %s\nDevice:  %s (%s)\n\n"+
+		"A device wants to use this PC for the next 14 days.\n\nCode on the device:  %s\nDevice:  %s (%s)\n\n"+
 			"It will see your screen and use your mouse, keyboard and clipboard. "+
 			"Allow it only if it's yours and shows this same code.\n\nAllow it?", code, name, addr))
 	title, _ := windows.UTF16PtrFromString("Fingertip")

@@ -31,6 +31,7 @@
   <symbol id="i-paste" viewBox="0 0 20 20"><rect x="3.5" y="4" width="13" height="13.5" rx="2.5"/><path d="M7.5 4V2.5h5V4M7.5 9h5M7.5 12.5h3"/></symbol>
 </svg>
 <video id="video" autoplay muted playsinline disablepictureinpicture></video>
+<canvas id="pointer" aria-hidden="true" hidden></canvas>
 <div id="screenOff" hidden>Screen off. Touches still control your PC.</div>
 <div id="surface"></div>
 <button id="tapStart" hidden>
@@ -73,6 +74,7 @@
     <label>Pointer speed <input id="sens" type="range" min="0.5" max="5" step="0.1"></label>
     <label>Scroll speed <input id="scroll" type="range" min="0.5" max="4" step="0.1"></label>
     <label>Stats for nerds <input id="showStats" type="checkbox" role="switch"></label>
+    <div id="renewRow" class="line" hidden><span id="renewText"></span><button id="btnRenew">Renew</button></div>
     <details class="help">
       <summary>How it works</summary>
       <dl>
@@ -98,7 +100,7 @@
     <h2 id="pairTitle">Pair with your PC</h2>
     <div id="pairCode" hidden></div>
     <p id="pairText" aria-live="polite"></p>
-    <div class="row"><button id="btnPair" class="primary">Pair this phone</button></div>
+    <div class="row"><button id="btnPairLater" hidden>Later</button><button id="btnPair" class="primary">Pair this phone</button></div>
   </div>
 </div>
 
@@ -114,6 +116,7 @@
   </div>
 </div>
 
+<script src="/cursor.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

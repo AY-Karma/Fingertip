@@ -109,7 +109,8 @@ func logBlocked(what string, n uintptr, want int, err error) {
 	}
 }
 
-func sendMouse(in ...mouseInput) {
+// In a variable so that tests can replace it, like sendKeys and cursorPos below.
+var sendMouse = func(in ...mouseInput) {
 	for i := range in {
 		in[i].typ = inputMouse
 	}
@@ -120,7 +121,7 @@ func sendMouse(in ...mouseInput) {
 }
 
 // sendKeys reports whether Windows took all of them.
-func sendKeys(in []keyInput) bool {
+var sendKeys = func(in []keyInput) bool {
 	if len(in) == 0 {
 		return true
 	}
@@ -147,7 +148,7 @@ func moveTo(px, py int32) {
 	sendMouse(mouseInput{dx: absCoord(px-vx, vw), dy: absCoord(py-vy, vh), flags: mMove | mAbsolute | mVirtualDsk})
 }
 
-func cursorPos() (x, y int32, ok bool) {
+var cursorPos = func() (x, y int32, ok bool) {
 	var p struct{ X, Y int32 }
 	r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&p)))
 	return p.X, p.Y, r != 0

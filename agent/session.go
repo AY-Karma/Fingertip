@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -15,7 +16,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,12 +75,8 @@ func (l *socketList) ListenUDP(network string, addr *net.UDPAddr) (transport.UDP
 func (a *rtcAPI) get() (*webrtc.API, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	var ips []string
-	for _, ip := range lanIPs() {
-		ips = append(ips, ip.ip.String())
-	}
-	sort.Strings(ips)
-	addrs := strings.Join(ips, " ")
+	ifs, _ := net.InterfaceAddrs()
+	addrs := strings.Join(mediaIPs(lanIPs(), ifs), " ")
 	if a.api != nil && addrs == a.addrs && a.alive() {
 		return a.api, nil
 	}
@@ -108,12 +104,19 @@ func newAPI() (*webrtc.API, io.Closer, []transport.UDPConn, error) {
 		return nil, nil, nil, err
 	}
 	socks := &socketList{Net: mn}
-	udpMux, err := ice.NewMultiUDPMuxFromPort(*flagUDP, ice.UDPMuxFromPortWithNetworks(ice.NetworkTypeUDP4), ice.UDPMuxFromPortWithNet(socks))
+	udpMux, err := ice.NewMultiUDPMuxFromPort(*flagUDP, ice.UDPMuxFromPortWithNetworks(ice.NetworkTypeUDP4), ice.UDPMuxFromPortWithNet(socks), ice.UDPMuxFromPortWithIPFilter(offered))
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("UDP port %d busy (is another copy running?): %w", *flagUDP, err)
 	}
 	se.SetICEUDPMux(udpMux)
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
+	var closer io.Closer = udpMux
+	if tcpMux := awayTCP(*flagUDP); tcpMux != nil { // only over Tailscale, see there
+		se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4, webrtc.NetworkTypeTCP4})
+		se.SetICETCPMux(tcpMux)
+		se.DisableActiveTCP(true)
+		closer = closeBoth{udpMux, tcpMux}
+	}
 	se.SetICEMulticastDNSMode(ice.MulticastDNSModeQueryOnly) // resolve Safari's .local candidates
 	// Notice a phone that vanished without saying bye (app frozen, Wi-Fi gone)
 	// within ~3 s instead of ~5 s, so the PC stops capturing sooner.
@@ -121,7 +124,7 @@ func newAPI() (*webrtc.API, io.Closer, []transport.UDPConn, error) {
 	// After a gap in the Wi-Fi, try the data channels again every second at least.
 	// By default the wait doubles each time, up to a minute.
 	se.SetSCTPRTOMax(time.Second)
-	return webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(ir), webrtc.WithSettingEngine(se)), udpMux, socks.conns, nil
+	return webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithInterceptorRegistry(ir), webrtc.WithSettingEngine(se)), closer, socks.conns, nil
 }
 
 // mediaSetup lists the codecs and the per-packet helpers. Pion's defaults also
@@ -141,6 +144,7 @@ func mediaSetup() (*webrtc.MediaEngine, *interceptor.Registry, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+	ir.Add(linkWatch{}) // first, so it sees resends as well
 	ir.Add(resend)
 	ir.Add(reports)
 	ir.Add(sentClock{&interceptor.NoOp{}})
@@ -154,8 +158,11 @@ func mediaSetup() (*webrtc.MediaEngine, *interceptor.Registry, error) {
 	if err := webrtc.ConfigureSimulcastExtensionHeaders(m); err != nil {
 		return nil, nil, err
 	}
+	if err := m.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{URI: playoutURI}, webrtc.RTPCodecTypeVideo); err != nil {
+		return nil, nil, err
+	}
 	return m, ir, m.RegisterHeaderExtension(webrtc.RTPHeaderExtensionCapability{
-		URI: "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"}, webrtc.RTPCodecTypeVideo)
+		URI: twccURI}, webrtc.RTPCodecTypeVideo)
 }
 
 // sentClock notes the RTP time of the last frame that was sent, to compare with
@@ -187,12 +194,17 @@ type session struct {
 
 	mu     sync.Mutex
 	dc     *webrtc.DataChannel
+	ptrDc  *webrtc.DataChannel // the one that doesn't resend
 	closed bool
 	ended  atomic.Bool // same as closed, for input: mu can be held while FFmpeg starts
 	frames atomic.Int64
 	bytes  atomic.Int64
 	plis   atomic.Int64
 	follow atomic.Bool // see cursorLoop
+
+	// The pointer (cursor.go).
+	phoneDraws   bool // the phone can draw it; fixed
+	mouseInVideo bool // nobody else can, so new encoders put it in the video; guarded by mu
 
 	// encoder (encoder.go); guarded by mu
 	live, next *encoder // streaming now / starting up to replace it
@@ -208,6 +220,9 @@ type session struct {
 	shownTS    uint32       // RTP time of the last frame the phone showed; 0: unknown
 	ladder     []encCfg
 	rc         rateCtl
+	brake      brake       // linkwatch.go
+	linkSeen   time.Time   // when that last had news
+	brakeTest  brakeTest   // encoder.go
 	writeMu    sync.Mutex  // serialises frame writes and encoder hand-over
 	lastWrite  time.Time   // guarded by writeMu
 	tail       *time.Timer // see closeTail; guarded by writeMu
@@ -256,14 +271,12 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	link := make(chan float64, 1) // asking Windows takes a few ms, so do it next to the rest
+	var link string
+	var mbps float64
+	linked := make(chan struct{}) // asking Windows takes a few ms, so do it next to the rest
 	go func() {
-		a, _ := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
-		if a == nil {
-			link <- 0
-			return
-		}
-		link <- linkMbps(a.IP)
+		link, mbps = linkOf(r)
+		close(linked)
 	}()
 	wakeDisplay()
 	enc := ensureEncoder(ff, true)
@@ -310,17 +323,22 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 	// One phone at a time: a new connection replaces the old one. Only now, so an
 	// offer that can't work doesn't end a session that does.
 	closeCurrent(replaced)
-	mbps := <-link
+	<-linked
 	curMu.Lock()
 	nextID++
 	s := &session{id: nextID, pc: pc, track: track, ff: ff, enc: enc, in: &inputState{}, ptr: &pointerState{move: moveRelative, place: moveAbsolute, scroll: wheel}, ladder: buildLadder(enc), offerAt: time.Now()}
-	s.rc = rateCtl{idx: max(min(startRung(), len(s.ladder)-1), linkRung(s.ladder, mbps)), upWait: 6}
+	s.rc = rateCtl{idx: max(min(startRung(), len(s.ladder)-1), linkRung(s.ladder, mbps), awayRung(s.ladder, link)), upWait: 6}
 	s.wantCfg = s.ladder[s.rc.idx]
 	s.screenOff = r.Header.Get("X-Screen") == "off"
+	s.phoneDraws = r.Header.Get("X-Cursor") == "on" && canReadPointer()
+	s.mouseInVideo = !s.phoneDraws
 	old := cur
 	cur = s
 	curMu.Unlock()
 	log.Printf("[s%d] the PC's link sends at %.0f Mbit/s", s.id, mbps)
+	if _, ok := fromAway(r); ok {
+		log.Printf("[s%d] over Tailscale, way to the phone: %s", s.id, cmp.Or(link, "unknown"))
+	}
 	if old != nil { // two offers at the same time
 		old.close(replaced)
 	}
@@ -328,9 +346,12 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 
 	go func() { // drain RTCP (feeds the NACK responder), answer keyframe requests
 		for {
-			pkts, _, err := sender.ReadRTCP()
+			pkts, attrs, err := sender.ReadRTCP()
 			if err != nil {
 				return
+			}
+			if v, ok := attrs.Get(linkKey{}).(linkView); ok {
+				s.onLink(v)
 			}
 			for _, p := range pkts {
 				switch p.(type) {
@@ -360,6 +381,9 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 	})
 	pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		if dc.Label() == "ptr" {
+			s.mu.Lock()
+			s.ptrDc = dc
+			s.mu.Unlock()
 			dc.OnMessage(func(m webrtc.DataChannelMessage) { s.handleCtl(dc, m.Data) })
 			return
 		}
@@ -394,6 +418,7 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Session", strconv.Itoa(s.id)) // the phone quotes it when it says bye
 	w.Header().Set("X-Build", webBuild)             // the phone reloads itself when this changes
+	w.Header().Set("X-Link", link)                  // home, direct, relay or empty
 	json.NewEncoder(w).Encode(pc.LocalDescription())
 }
 
@@ -419,6 +444,8 @@ type ctlMsg struct {
 	I    int         `json:"i"`
 	N    int         `json:"n"`
 	Pst  bool        `json:"paste"` // "clip": also press Ctrl+V once it's on the clipboard
+
+	Ask bool `json:"ask"` // "p": the phone missed the answer (cursor.go)
 }
 
 func (s *session) handleCtl(dc *webrtc.DataChannel, data []byte) {
@@ -472,31 +499,6 @@ func (s *session) handleCtl(dc *webrtc.DataChannel, data []byte) {
 		s.vol.request(dc, nil, &m.D)
 	case "clip": // phone clipboard -> PC clipboard
 		s.onClipChunk(m)
-	}
-}
-
-// cursorLoop tells the phone where the mouse is, so a zoomed-in view can follow it.
-func (s *session) cursorLoop() {
-	var lx, ly float64 = -1, -1
-	t := time.NewTicker(33 * time.Millisecond)
-	defer t.Stop()
-	for range t.C {
-		s.mu.Lock()
-		closed, off, dc := s.closed, s.screenOff, s.dc
-		s.mu.Unlock()
-		if closed {
-			return
-		}
-		if off || !s.follow.Load() || dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
-			lx = -1 // send it at once when it's wanted again
-			continue
-		}
-		x, y, ok := cursorNorm()
-		if !ok || (x == lx && y == ly) {
-			continue
-		}
-		lx, ly = x, y
-		dc.SendText(fmt.Sprintf(`{"t":"cur","x":%.5f,"y":%.5f}`, x, y))
 	}
 }
 
@@ -699,8 +701,7 @@ func findFFmpeg() string {
 			return p
 		}
 	}
-	log.Fatal("ffmpeg not found; install it (winget install Gyan.FFmpeg) or pass -ffmpeg C:\\path\\to\\ffmpeg.exe")
-	return ""
+	return "" // main says so
 }
 
 // byeHandler lets the phone end its session with a beacon as it is hidden, in

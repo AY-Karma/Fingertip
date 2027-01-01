@@ -2,13 +2,12 @@ package main
 
 // The icon next to the clock (Windows keeps new ones in its "hidden icons"
 // menu) for the copy that runs without a window: it shows that Fingertip is
-// there and whether a phone is connected, and it can stop it.
+// there and whether a phone is connected, opens the window, and can stop it.
 
 import (
 	"log"
-	"os/exec"
 	"runtime"
-	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -44,7 +43,7 @@ const (
 	wmTray       = 0x8001 // ours: something happened on the icon
 
 	nimAdd, nimModify, nimDelete = 0, 1, 2
-	trayStop                     = 1 // menu command
+	trayStop, trayOpen           = 1, 2 // menu commands
 )
 
 type notifyIconData struct { // NOTIFYICONDATAW
@@ -81,6 +80,11 @@ func trayStatus() string {
 	if phoneConnected() {
 		return "Phone connected"
 	}
+	status.Lock()
+	defer status.Unlock()
+	if status.trouble {
+		return "Needs attention, click to see"
+	}
 	return "Ready, no phone connected"
 }
 
@@ -88,14 +92,7 @@ func trayStatus() string {
 // when Fingertip should stop.
 func runTray(quit func()) {
 	runtime.LockOSThread() // a window belongs to its thread
-	png, _ := webFS.ReadFile("web/favicon-32.png")
-	const smCXSmIcon, iconVersion = 49, 0x00030000
-	side := uintptr(metric(smCXSmIcon))
-	icon, _, err := procCreateIcon.Call(uintptr(unsafe.Pointer(&png[0])), uintptr(len(png)), 1, iconVersion, side, side, 0)
-	if icon == 0 {
-		log.Printf("no tray icon: %v", err)
-		return
-	}
+	icon := loadIcon("web/favicon-32.png", metric(smCXSmIcon))
 	taskbarCreated, _, _ := procRegisterWindowMessage.Call(uintptr(unsafe.Pointer(utf16z("TaskbarCreated"))))
 
 	nid := notifyIconData{id: 1, flags: 1 | 2 | 4, callbackMessage: wmTray, icon: icon} // message, icon, tip
@@ -104,16 +101,16 @@ func runTray(quit func()) {
 		r, _, _ := procShellNotifyIcon.Call(what, uintptr(unsafe.Pointer(&nid)))
 		return r != 0
 	}
-	shown, status := false, ""
+	shown, tip := false, ""
 	// refresh also adds the icon: at sign-in the taskbar may not be there yet.
 	refresh := func() {
 		now := trayStatus()
-		if shown && now == status {
+		if shown && now == tip {
 			return
 		}
-		status = now
+		tip = now
 		nid.tip = [128]uint16{}
-		copy(nid.tip[:127], windows.StringToUTF16("Fingertip: "+status))
+		copy(nid.tip[:127], windows.StringToUTF16("Fingertip: "+tip))
 		if shown {
 			shown = notify(nimModify)
 		} else {
@@ -121,23 +118,39 @@ func runTray(quit func()) {
 		}
 	}
 
+	stop := func() {
+		notify(nimDelete)
+		quit()
+	}
 	proc := func(hwnd, msg, wp, lp uintptr) uintptr {
 		switch {
 		case msg == wmTimer:
 			refresh()
-			return 0
-		case msg == wmTray && (lp == wmLButtonUp || lp == wmRButtonUp):
-			if trayMenu(hwnd) == trayStop && confirmStop(hwnd) {
-				if err := disableAutostart(); err != nil {
-					log.Printf("could not turn autostart off (%v); Fingertip will come back within a minute", err)
-				}
-				notify(nimDelete)
-				quit()
+			status.Lock()
+			again := status.ready && status.trouble && theWindow == nil && time.Since(status.looked) > time.Minute
+			status.Unlock()
+			if again && looking.CompareAndSwap(false, true) { // it may have been solved since
+				go func() {
+					makeModel()
+					looking.Store(false)
+				}()
 			}
 			return 0
-		case msg == wmClose: // run.ps1 is replacing this copy
-			notify(nimDelete)
-			quit()
+		case msg == wmOpen || msg == wmTray && lp == wmLButtonUp:
+			openWindow(stop)
+			return 0
+		case msg == wmTray && lp == wmRButtonUp:
+			switch trayMenu(hwnd) {
+			case trayOpen:
+				openWindow(stop)
+			case trayStop:
+				if stopFingertip(hwnd) {
+					stop()
+				}
+			}
+			return 0
+		case msg == wmClose: // run.ps1 or setup is replacing this copy
+			stop()
 			return 0
 		case msg == wmEndSession && wp != 0: // signing out or shutting down
 			closeCurrent("shutdown")
@@ -150,7 +163,7 @@ func runTray(quit func()) {
 		r, _, _ := procDefWindowProc.Call(hwnd, msg, wp, lp)
 		return r
 	}
-	class := utf16z("FingertipTray")
+	class := utf16z(trayClass())
 	wc := wndClassEx{wndProc: windows.NewCallback(proc), className: class}
 	wc.size = uint32(unsafe.Sizeof(wc))
 	procRegisterClassEx.Call(uintptr(unsafe.Pointer(&wc)))
@@ -165,6 +178,9 @@ func runTray(quit func()) {
 	nid.hwnd = hwnd
 	refresh()
 	procSetTimer.Call(hwnd, 1, 2000, 0)
+	if *flagWindow {
+		openWindow(stop)
+	}
 	var m struct {
 		hwnd    uintptr
 		message uint32
@@ -177,6 +193,11 @@ func runTray(quit func()) {
 		if r, _, _ := procGetMessage.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0); int32(r) <= 0 {
 			return
 		}
+		if w := theWindow; w != nil { // the Tab key, Enter and Esc
+			if r, _, _ := procIsDialogMessage.Call(w.hwnd, uintptr(unsafe.Pointer(&m))); r != 0 {
+				continue
+			}
+		}
 		procDispatchMessage.Call(uintptr(unsafe.Pointer(&m)))
 	}
 }
@@ -188,6 +209,7 @@ func trayMenu(hwnd uintptr) uintptr {
 	const grayed, separator = 0x1, 0x800
 	procAppendMenu.Call(menu, grayed, 0, uintptr(unsafe.Pointer(utf16z("Fingertip: "+trayStatus()))))
 	procAppendMenu.Call(menu, separator, 0, 0)
+	procAppendMenu.Call(menu, 0, trayOpen, uintptr(unsafe.Pointer(utf16z("Open Fingertip"))))
 	procAppendMenu.Call(menu, 0, trayStop, uintptr(unsafe.Pointer(utf16z("Stop Fingertip..."))))
 	x, y, _ := cursorPos()
 	procSetForegroundWindow.Call(hwnd) // or it stays open when you click elsewhere
@@ -197,21 +219,24 @@ func trayMenu(hwnd uintptr) uintptr {
 	return cmd
 }
 
-// confirmStop asks first: a phone could tap this too, and then can't come back.
-func confirmStop(hwnd uintptr) bool {
-	const yesNo, question, defaultNo, foreground, topmost, idYes = 0x4, 0x20, 0x100, 0x10000, 0x40000, 6
-	r, _, _ := procMessageBox.Call(hwnd, uintptr(unsafe.Pointer(utf16z(
-		"Stop Fingertip and turn autostart off?\n\nPhones can't connect until you turn it on again at this PC, with:\nfingertip autostart on"))),
-		uintptr(unsafe.Pointer(utf16z("Fingertip"))), yesNo|question|defaultNo|foreground|topmost)
-	return r == idYes
-}
-
-// disableAutostart stops the every-minute check from starting Fingertip again.
-// "fingertip autostart on" makes the task anew.
-func disableAutostart() error {
-	cmd := exec.Command("schtasks.exe", "/Change", "/TN", "Fingertip", "/DISABLE")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	return cmd.Run()
+// stopFingertip asks first: a phone could tap this too, and then can't come back.
+// It turns always ready off as well, or Fingertip would be back within a minute.
+func stopFingertip(hwnd uintptr) bool {
+	always := task().Get(ownPath()).On()
+	text := "Stop Fingertip?\n\nPhones can't connect until you open it again from the Start menu."
+	if always {
+		text = "Stop Fingertip and turn “Always ready” off?\n\nPhones can't connect until you open it again from the Start menu."
+	}
+	if messageBox(hwnd, text, mbYesNo|mbWarning|mbDefaultNo) != idYes {
+		return false
+	}
+	if always {
+		if err := task().Off(ownPath()); err != nil {
+			log.Printf("could not turn always ready off: %v", err)
+			messageBox(hwnd, "Windows didn't turn “Always ready” off, so Fingertip will be back within a minute.", mbWarning)
+		}
+	}
+	return true
 }
 
 func utf16z(s string) *uint16 {

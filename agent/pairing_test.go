@@ -95,8 +95,8 @@ func knows(p *pairing, key string) bool { ok, _ := p.check(key); return ok }
 func TestPairingRunsOut(t *testing.T) {
 	ago := func(d time.Duration) time.Time { return time.Now().Add(-d) }
 	p := &pairing{path: filepath.Join(t.TempDir(), "devices.json"), devices: []device{
-		{"iPhone", hashKey("old"), ago(pairedFor)},
-		{"iPhone", hashKey("fresh"), ago(pairedFor - time.Minute)},
+		{"iPhone", hashKey("old"), ago(pairedFor), ""},
+		{"iPhone", hashKey("fresh"), ago(pairedFor - time.Minute), ""},
 	}}
 	if ok, expired := p.check("old"); ok || !expired {
 		t.Errorf("after 14 days: ok %v, expired %v", ok, expired)

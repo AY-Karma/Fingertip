@@ -11,6 +11,7 @@ require (
 	github.com/pion/transport/v5 v5.1.7
 	github.com/pion/webrtc/v4 v4.2.30
 	golang.org/x/sys v0.51.0
+	rsc.io/qr v0.2.0
 )
 
 require (
@@ -30,5 +31,4 @@ require (
 	golang.org/x/net v0.56.0 // indirect
 	golang.org/x/term v0.44.0 // indirect
 	golang.org/x/time v0.14.0 // indirect
-	rsc.io/qr v0.2.0 // indirect
 )

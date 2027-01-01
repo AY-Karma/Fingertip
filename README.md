@@ -15,7 +15,7 @@
   <img src="https://img.shields.io/badge/phone-any%20browser-2b2f36?style=flat-square" alt="Any phone browser">
 </p>
 
-There's no App Store app. The phone side is a web page. It opens in whatever browser your phone uses (Safari, Chrome, Edge or Firefox), and you can add it to your Home Screen so it opens full screen like an app. Nothing leaves your home network.
+There's no App Store app. The phone side is a web page. It opens in whatever browser your phone uses (Safari, Chrome, Edge or Firefox), and you can add it to your Home Screen so it opens full screen like an app. Nothing leaves your home network, unless you turn on Away from home.
 
 <p align="center">
   <img src="docs/assets/hero.svg" width="100%" alt="A fingertip touches an iPhone showing a Windows desktop, and the laptop clicks the same spot">
@@ -30,6 +30,20 @@ There's no App Store app. The phone side is a web page. It opens in whatever bro
 Pick how you want to run it. The phone part is the same either way.
 
 <details name="setup" open>
+<summary><b>Setup file</b> (easiest)</summary>
+
+1. Double-click `Fingertip-Setup.exe`. Windows warns about an unknown app, because Fingertip isn't signed. If you trust where you got the file, choose **More info**, then **Run anyway**.
+2. Click **Install**. It needs no administrator. Leave **Always ready** ticked to connect at any time.
+3. If Windows asks about network access, choose **Allow**.
+4. Scan the code in the window with your phone.
+
+If something is in the way, the window says what and has a button for it. Click the icon by the clock to open it again. You can also unpair phones there. To remove Fingertip, use Windows Settings → Apps.
+
+To build the setup file yourself, run `package.ps1`. It writes `dist\Fingertip-Setup.exe` (38 MB).
+
+</details>
+
+<details name="setup">
 <summary><b>From this folder</b> (installs what's missing)</summary>
 
 1. **Start it.**
@@ -50,11 +64,11 @@ powershell -NoProfile -Command "$d=(Get-Location).Path; $p=[Environment]::GetEnv
 <details name="setup">
 <summary><b>Portable zip</b> (for another PC, nothing to install)</summary>
 
-1. On a PC that already runs Fingertip, make the zip.
+1. On a PC with Go, make the zip.
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\package.ps1
    ```
-   It writes `dist\Fingertip-windows.zip` (about 90 MB, most of it FFmpeg).
+   It writes `dist\Fingertip-windows.zip` (about 45 MB, most of it FFmpeg).
 2. Copy the zip to the other PC, unzip it anywhere and double-click **Start Fingertip.cmd**.
 3. **Allow network access** when Windows asks about `fingertip.exe`. If Windows SmartScreen warns about an unknown app, choose More info, then Run anyway.
 
@@ -88,10 +102,24 @@ Fingertip then runs without a window, as an icon by the clock. Windows puts it i
 | Add another phone | Open `http://<your PC's name>.local:8080` on it, or type `fingertip` to see the QR code. That takes over from the hidden copy, which returns within a minute after you press <kbd>Ctrl</kbd>+<kbd>C</kbd>. |
 | Use your own settings | Add them at the end, such as `fingertip autostart on -bitrate 8M` |
 
-This needs the `fingertip` command from the first setup section above, and isn't in the portable zip yet.
+The `fingertip` command comes from the "From this folder" section above. With the setup file or the zip, use the **Always ready** switch in the window instead.
 
 > [!TIP]
 > Want the PC to stay awake so you can always reach it? Turn autostart on with `fingertip autostart on -awake`. It then stays awake while it's plugged in or a phone is connected. Run `fingertip autostart on` again to go back.
+
+### Away from home
+
+Off by default. It uses [Tailscale](https://tailscale.com), a private network between your own devices.
+
+1. Install Tailscale on the PC and the phone, and sign in to the same account.
+2. In Tailscale's admin console, on the DNS page, turn on **MagicDNS** and **HTTPS Certificates**. This puts the PC's name in a public list, so rename the PC in Tailscale first if the name is private.
+3. Turn on **Away from home** in Fingertip's window, or run `fingertip -away on`.
+4. Open the address it shows on the phone. It works at home too and needs no certificate installation. Your PC still asks before a new phone can connect.
+
+Pairing lasts 14 days, and renewing it needs a click on the PC. Renew it in the phone's settings before a long trip. The PC also has to stay awake and unlocked.
+
+> [!NOTE]
+> This is new and hasn't been tried with a real iPhone away from home yet.
 
 ### What it runs on
 
@@ -100,7 +128,7 @@ This needs the `fingertip` command from the first setup section above, and isn't
 | PC | Windows 10 or 11 |
 | Video encoder | Picked on its own at start. NVIDIA (NVENC), AMD (AMF) and Intel (Quick Sync) graphics encode on the graphics chip. Without one, the CPU encodes at 30 fps, which costs more CPU. |
 | Phone | iPhone with Safari, Chrome, Edge or Firefox. Android with Chrome should work the same way. |
-| Network | Phone and PC on the same Wi-Fi |
+| Network | Phone and PC on the same Wi-Fi, or both in your own Tailscale network |
 
 > [!WARNING]
 > **Read this before you use Fingertip.** A paired phone can see your screen and use your mouse, keyboard and clipboard, as if it were sitting at your PC.
@@ -269,7 +297,7 @@ Pass these to `run.ps1`, `fingertip` or `Start Fingertip.cmd`.
 
 | Problem | Fix |
 |---|---|
-| The phone says it can't reach the PC | Check both are on the same Wi-Fi. Fingertip refuses phones on another network, such as a guest network, a VPN or mobile data. Then check the Windows firewall allows `fingertip.exe` on Public networks, and that no Block rule exists for it. |
+| The phone says it can't reach the PC | Check both are on the same Wi-Fi. Fingertip refuses phones on another network, such as a guest network, a VPN or mobile data, unless Away from home is on. Then check the Windows firewall allows `fingertip.exe` on Public networks, and that no Block rule exists for it. |
 | The icon worked before, but not now | Check the PC is on, signed in and not asleep, and that Fingertip is running. If the router gave the PC a new address, the icon points to the old one. Set it up from your PC's name instead, such as `http://my-pc.local:8080`, and the icon keeps working. |
 | The browser says the connection isn't private | The certificate isn't installed or trusted yet. Open `http://<your PC>:8080` and follow the steps. |
 | "Pair with your PC" appears again | This happens every 14 days, for safety, and after `-new-token`. You don't need to install the certificate again. Tap **Pair this phone** and click **Yes** on the PC. |
@@ -295,8 +323,12 @@ agent/
   main.go              flags, web servers, setup page, QR code
   cert.go              the PC's own certificate for HTTPS
   pairing.go           asks at the PC before a new phone may connect
+  tailscale.go         away from home, through the user's own Tailscale network
   session.go           one phone connection (WebRTC)
   encoder.go           encoder choice, FFmpeg capture, switching, adaptive bitrate
+  linkwatch.go         sees a queue on the Wi-Fi early and captures fewer frames
+  cursor.go            the pointer the phone draws
+  cursor_windows.go    reads it from Windows
   input_windows.go     mouse and keyboard via SendInput
   inputmath.go         the arithmetic behind it
   monitor_windows.go   where the captured monitor is on the desktop
@@ -305,12 +337,17 @@ agent/
   static.go            serves the phone page, compressed
   netguard.go          refuses devices outside the PC's network
   awake_windows.go     screen on when a phone connects, -awake
-  tray_windows.go      the icon by the clock, with autostart
+  tray_windows.go      the icon by the clock
+  window_windows.go    the window: QR code, switches, paired phones
+  checks.go            what keeps a phone from connecting, in plain words
+  facts_windows.go     looks that up in Windows, read-only
   web/                 the phone app (plain HTML, CSS, JS, no build step)
   cmd/probe/           a fake phone for smoke tests
   cmd/hidden/          starts the agent without a window, for autostart
+  cmd/setup/           the setup program
+  cmd/pack/            puts the files into it
 run.ps1                install what's missing, build and run, autostart
-package.ps1            build the portable zip
+package.ps1            build the setup file and the portable zip
 ```
 
 From `agent/`, `go run ./cmd/probe -key <key>` acts as a phone. It checks pairing, video and the control channel. Add `-full` to also check keyframe requests, the bitrate steps and clipboard sync. That run replaces the text on your PC clipboard. Add `-touch` to check where the pointer lands. It moves the cursor for about 5 seconds and never clicks. Add `-volume` to check the volume slider, which changes the volume for a moment. Run it once with `-pair` instead of `-key` and click Yes on the PC to get a key.
