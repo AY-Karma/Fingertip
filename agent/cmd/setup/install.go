@@ -151,7 +151,7 @@ func (s *setup) sweep() {
 
 // ours is everything setup may have put in the folder. Uninstalling deletes these
 // and nothing else, in case someone keeps files of their own there.
-var ours = []string{appExe, launcherExe, "ffmpeg.exe", "FFmpeg-license.txt"}
+var ours = []string{appExe, launcherExe, "ffmpeg.exe", "FFmpeg-license.txt", "Licenses.txt"}
 
 func (s *setup) uninstall(forgetPhones bool) error {
 	// First what would start it again, then the program.

@@ -77,6 +77,19 @@ try {
   Copy-Item $FFmpeg "$dir\ffmpeg.exe"   # fingertip.exe looks next to itself first
   if (Test-Path $license) { Copy-Item $license $dir }
 
+  # The licences of everything that is built in. Theirs ask for it.
+  $mit = Get-Content -Raw "$PSScriptRoot\LICENSE"
+  $all = @("Fingertip`n`n$mit", "QOA, the sound's sample coding (https://github.com/phoboslab/qoa)`n`n" + ($mit -replace 'Copyright \(c\).*', 'Copyright (c) 2023 Dominic Szablewski'),
+    "Go (https://go.dev)`n`n" + (Get-Content -Raw (Join-Path (& $go env GOROOT) 'LICENSE')))
+  foreach ($m in (& $go list -deps -f '{{with .Module}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}' . ./cmd/hidden ./cmd/setup | Sort-Object -Unique)) {
+    $name, $version, $at = $m -split '\|'
+    if (-not $version) { continue } # Fingertip itself
+    $texts = @(Get-ChildItem $at -File | Where-Object Name -match '^(LICENSE|NOTICE|COPYING)')
+    if (-not $texts) { throw "$name has no licence file" }
+    $all += "$name $version`n`n" + (($texts | ForEach-Object { Get-Content -Raw $_.FullName }) -join "`n")
+  }
+  Set-Content -Encoding utf8 "$dir\Licenses.txt" ($all -join ("`n" + '=' * 78 + "`n`n"))
+
   Write-Host 'Packing (one or two minutes the first time)...'
   $files = @(Get-ChildItem $dir -File | ForEach-Object { $_.FullName }) + "$tools\uninstall.exe"
   Invoke-Pack box $box $tools @files

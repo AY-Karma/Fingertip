@@ -5,7 +5,7 @@
 <h1 align="center">Fingertip</h1>
 
 <p align="center">
-  Use your Windows PC from your iPhone, over your home Wi-Fi.<br>
+  Use your Windows PC from your iPhone or Android phone, over your home Wi-Fi.<br>
   The screen streams to the phone. Your touches and typing go back as mouse and keyboard.
 </p>
 
@@ -32,7 +32,7 @@ Pick how you want to run it. The phone part is the same either way.
 <details name="setup" open>
 <summary><b>Setup file</b> (easiest)</summary>
 
-1. Double-click `Fingertip-Setup.exe`. Windows warns about an unknown app, because Fingertip isn't signed. If you trust where you got the file, choose **More info**, then **Run anyway**.
+1. Download `Fingertip-Setup.exe` from [Releases](https://github.com/AY-Karma/Fingertip/releases) and double-click it. Windows warns about an unknown app, because Fingertip isn't signed. If you trust where you got the file, choose **More info**, then **Run anyway**.
 2. Click **Install**. It needs no administrator. Leave **Always ready** ticked to connect at any time.
 3. If Windows asks about network access, choose **Allow**.
 4. Scan the code in the window with your phone.
@@ -64,12 +64,8 @@ powershell -NoProfile -Command "$d=(Get-Location).Path; $p=[Environment]::GetEnv
 <details name="setup">
 <summary><b>Portable zip</b> (for another PC, nothing to install)</summary>
 
-1. On a PC with Go, make the zip.
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\package.ps1
-   ```
-   It writes `dist\Fingertip-windows.zip` (about 45 MB, most of it FFmpeg).
-2. Copy the zip to the other PC, unzip it anywhere and double-click **Start Fingertip.cmd**.
+1. Download `Fingertip-windows.zip` from [Releases](https://github.com/AY-Karma/Fingertip/releases) (about 45 MB, most of it FFmpeg). `package.ps1` makes it too.
+2. Unzip it anywhere on the PC and double-click **Start Fingertip.cmd**.
 3. **Allow network access** when Windows asks about `fingertip.exe`. If Windows SmartScreen warns about an unknown app, choose More info, then Run anyway.
 
 </details>
@@ -383,3 +379,7 @@ From `agent/`, `go run ./cmd/probe -key <key>` acts as a phone. It checks pairin
 [docs/STATUS.md](docs/STATUS.md) has the project status. [docs/phase0-latency-verdict.md](docs/phase0-latency-verdict.md) has the latency tests behind the design.
 
 </details>
+
+## License
+
+Fingertip is under the [MIT license](LICENSE). The downloads also contain FFmpeg, a separate program under the GPL, and a few open-source libraries. Their licenses are in `FFmpeg-license.txt` and `Licenses.txt` next to the program.

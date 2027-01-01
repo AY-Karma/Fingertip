@@ -50,7 +50,7 @@ func fakeSetup(t *testing.T) (*setup, *[]string) {
 func boxOf(t *testing.T, version string) []byte {
 	t.Helper()
 	var files []payload.File
-	for _, n := range []string{appExe, launcherExe, "ffmpeg.exe", "FFmpeg-license.txt", uninstallExe} {
+	for _, n := range []string{appExe, launcherExe, "ffmpeg.exe", "FFmpeg-license.txt", "Licenses.txt", uninstallExe} {
 		files = append(files, payload.File{Name: n, Data: []byte(n + " " + version)})
 	}
 	b, err := payload.Pack(files, "")
@@ -85,7 +85,7 @@ func TestInstallUpdateUninstall(t *testing.T) {
 	if want := []string{"stop", "stop", "shortcut", "register", "always on"}; !slices.Equal(*calls, want) {
 		t.Errorf("%q", *calls)
 	}
-	if len(s.files()) != 5 || !strings.HasSuffix(read(t, s.link), `fingertip.exe" -background -window`) {
+	if len(s.files()) != 6 || !strings.HasSuffix(read(t, s.link), `fingertip.exe" -background -window`) {
 		t.Errorf("%q, link %q", s.files(), read(t, s.link))
 	}
 
@@ -115,7 +115,7 @@ func TestInstallUpdateUninstall(t *testing.T) {
 		t.Errorf("the update lost something: %q", *calls)
 	}
 	s.sweep()
-	if len(s.files()) != 5 {
+	if len(s.files()) != 6 {
 		t.Errorf("left behind: %q", s.files())
 	}
 
@@ -156,7 +156,7 @@ func TestFailedUpdateKeepsTheOldVersion(t *testing.T) {
 				t.Errorf("%s: %s is %q", name, n, got)
 			}
 		}
-		if len(s.files()) != 5 {
+		if len(s.files()) != 6 {
 			t.Errorf("%s: left behind %q", name, s.files())
 		}
 	}
@@ -197,7 +197,7 @@ func TestUninstallStopsBeforeItDeletes(t *testing.T) {
 	}
 	*calls = nil
 	s.sys.stop = func(string) error { return errors.New("no") }
-	if s.uninstall(true) == nil || len(s.files()) != 5 || slices.Contains(*calls, "unregister") {
+	if s.uninstall(true) == nil || len(s.files()) != 6 || slices.Contains(*calls, "unregister") {
 		t.Errorf("%q %q", s.files(), *calls)
 	}
 }
