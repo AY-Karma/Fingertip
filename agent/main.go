@@ -146,6 +146,8 @@ func main() {
 		log.Fatal("no video encoder works on this PC (not even x264); is the screen captureable? Try updating graphics drivers")
 	}
 	dir := filepath.Join(os.Getenv("APPDATA"), "Fingertip")
+	silencedFile = filepath.Join(dir, "muted.json")
+	unmuteLeftovers(muteOutput)
 	ca, err := loadAuthority(dir)
 	if err != nil {
 		giveUp(fmt.Sprintf("certificate: %v", err))
@@ -176,6 +178,10 @@ func main() {
 	mux.HandleFunc("/bye", byeHandler(pair))
 	mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }) // setup.html looks for it
 	mux.Handle("/pair", pair)
+	go removePartials(downloadsFolder)
+	files := &fileShare{dir: downloadsFolder, copied: copiedFiles, pace: &filePace, allow: func(key string) bool { ok, _ := pair.check(key); return ok }}
+	mux.Handle("/files", files)
+	mux.Handle("/files/", files)
 	// A wrong key is only noted. The key is 256 random bits, so guessing it is
 	// hopeless at any speed, and a delay or a lockout could hit the real phone.
 	var wrongKey rareLog

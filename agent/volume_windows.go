@@ -37,6 +37,10 @@ const (
 
 type comObject struct{ vtbl *[16]uintptr }
 
+// call's pragma keeps what args point to in place while Windows writes there: Go
+// may move a stack.
+//
+//go:uintptrescapes
 func (o *comObject) call(method int, args ...uintptr) error {
 	r, _, _ := syscall.SyscallN(o.vtbl[method], append([]uintptr{uintptr(unsafe.Pointer(o))}, args...)...)
 	return hresult(r)

@@ -32,12 +32,14 @@
   <p id="oldIcon" class="warn" hidden>Fingertip now uses a secure connection, so this Home Screen icon is out of date. Delete it, then open this address in Safari: <b id="here"></b></p>
   <p id="otherBrowser" class="warn" hidden>Open this page in <b>Safari</b> for step 1. Other iPhone browsers can't install certificates. Address: <b id="here2"></b></p>
 
+  <p id="firefox" class="warn" hidden>Open this page in <b>Chrome</b>. Firefox ignores certificates you add to Android. Address: <b id="here3"></b></p>
+
   <p id="away" hidden>Is <b>Tailscale</b> connected on this phone? Then skip the certificate steps and open <a id="awayLink"></a>. That address works at home and away.</p>
 
   <ol id="steps">
     <li>
       <h2>1. Get your PC's certificate</h2>
-      <p>Tap the button, then <b>Allow</b><span class="ios"> and <b>Close</b></span>. It's only good for home-network addresses, not for websites.</p>
+      <p><span class="ios">Tap the button, then <b>Allow</b> and <b>Close</b>.</span><span class="android" hidden>Tap the button. If your browser warns about the file, choose <b>Download</b> or <b>Keep</b>.</span> It's only good for home-network addresses, not for websites.</p>
       <a class="btn" href="/fingertip.crt">Download certificate</a>
     </li>
     <li class="ios">
@@ -50,7 +52,9 @@
     </li>
     <li class="android" hidden>
       <h2>2. Install it</h2>
-      <p>In Settings, search for <b>CA certificate</b>, choose <b>Install anyway</b> and pick the file you downloaded. Then come back here.</p>
+      <p>Don't open the file itself. Open the <b>Settings</b> app, search for <b>CA certificate</b> and tap it. Choose <b>Install anyway</b>, unlock, and pick <b>fingertip.crt</b> in Downloads. Then come back here. This page notices it by itself.</p>
+      <p><b>Samsung:</b> Settings → Security and privacy → More security settings → Install from phone storage → CA certificate.</p>
+      <p>Android may then say that your network can be monitored. It says that for every certificate you add yourself.</p>
     </li>
   </ol>
 
@@ -62,21 +66,23 @@ const $ = (id) => document.getElementById(id), ua = navigator.userAgent;
 const home = `https://${location.hostname}:{{PORT}}/`;
 const android = /Android/i.test(ua), standalone = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
 if (location.search) history.replaceState(null, '', '/'); // an old link with a key in it
-$('here').textContent = $('here2').textContent = location.origin;
+$('here').textContent = $('here2').textContent = $('here3').textContent = location.origin;
 $('open').href = home;
 document.querySelectorAll('.ios').forEach((e) => (e.hidden = android));
 document.querySelectorAll('.android').forEach((e) => (e.hidden = !android));
 $('oldIcon').hidden = !standalone;
 $('steps').hidden = $('open').hidden = $('note').hidden = !!standalone;
 $('otherBrowser').hidden = standalone || !/CriOS|FxiOS|EdgiOS/.test(ua);
+$('firefox').hidden = !(android && /Firefox/.test(ua));
 // The secure page answers only once this phone trusts the certificate.
 async function check() {
   if (document.hidden || standalone) return;
   try { await fetch(home + 'ready', { mode: 'no-cors', cache: 'no-store' }); } catch { return; }
   clearInterval(timer);
   $('title').textContent = 'Your phone is ready';
-  $('intro').textContent = 'The connection to your PC is secure. Open Fingertip, add it to your Home Screen, then pair.';
-  $('steps').hidden = $('note').hidden = $('otherBrowser').hidden = true;
+  $('intro').textContent = android ? 'The connection to your PC is secure. Open Fingertip and pair. You can install it as an app from its Settings.'
+    : 'The connection to your PC is secure. Open Fingertip, add it to your Home Screen, then pair.';
+  $('steps').hidden = $('note').hidden = $('otherBrowser').hidden = $('firefox').hidden = true;
   $('open').classList.remove('quiet');
 }
 const timer = setInterval(check, 2000);

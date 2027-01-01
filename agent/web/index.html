@@ -28,6 +28,7 @@
   <symbol id="i-settings" viewBox="0 0 20 20"><path d="M2.5 6.5h7M14.5 6.5h3M2.5 13.5h3M10.5 13.5h7"/><circle cx="12" cy="6.5" r="2.25"/><circle cx="8" cy="13.5" r="2.25"/></symbol>
   <symbol id="i-more" viewBox="0 0 20 20"><path d="M5 10h.01M10 10h.01M15 10h.01" stroke-width="2.25"/></symbol>
   <symbol id="i-arrow" viewBox="0 0 20 20"><path d="M16 10H4.5M9 5.25 4.25 10 9 14.75"/></symbol>
+  <symbol id="i-file" viewBox="0 0 20 20"><path d="M11.5 2.5H6A1.5 1.5 0 0 0 4.5 4v12A1.5 1.5 0 0 0 6 17.5h8a1.5 1.5 0 0 0 1.5-1.5V6.5zM11.5 2.5v4h4"/></symbol>
   <symbol id="i-paste" viewBox="0 0 20 20"><rect x="3.5" y="4" width="13" height="13.5" rx="2.5"/><path d="M7.5 4V2.5h5V4M7.5 9h5M7.5 12.5h3"/></symbol>
 </svg>
 <video id="video" autoplay muted playsinline disablepictureinpicture></video>
@@ -37,7 +38,7 @@
 <button id="tapStart" hidden>
   <svg viewBox="0 0 72 72" width="72" height="72" aria-hidden="true"><circle cx="36" cy="36" r="35"/><path d="M30 25v22l18-11z"/></svg>
   <b>Tap to start</b>
-  <span>iPhone Low Power Mode stops video from starting on its own.</span>
+  <span>Your phone's battery saver stops video from starting on its own.</span>
 </button>
 
 <div id="status" class="chip" role="status" hidden></div>
@@ -47,10 +48,19 @@
 
 <div id="keys" class="bar" role="group" aria-label="Extra keys" hidden></div>
 
-<div id="volume" class="bar" role="group" aria-label="PC volume" hidden>
-  <button id="btnMute" aria-pressed="false" aria-label="Mute the PC">Mute</button>
-  <input id="vol" type="range" min="0" max="100" step="1" aria-label="PC volume">
-  <span id="volText"></span>
+<div id="volume" class="bar" role="group" aria-label="Sound" hidden>
+  <div class="where" role="group" aria-label="Where your PC's sound plays">
+    <span>Sound on</span>
+    <button data-sound="pc" class="on">PC</button><button data-sound="phone">Phone</button><button data-sound="both">Both</button>
+  </div>
+  <div id="volRow">
+    <button id="btnMute" aria-pressed="false" aria-label="Mute the PC">Mute</button>
+    <button id="volDown" class="step" aria-label="PC quieter">−</button>
+    <input id="vol" type="range" min="0" max="100" step="1" aria-label="PC volume">
+    <button id="volUp" class="step" aria-label="PC louder">+</button>
+    <span id="volText"></span>
+  </div>
+  <p id="volHint" hidden>Use your phone's volume buttons. Your PC is muted.</p>
 </div>
 
 <div id="toolbar" class="bar" role="group" aria-label="Toolbar">
@@ -60,7 +70,7 @@
   </div>
   <button id="btnKbd" class="sep" aria-pressed="false" aria-label="Keyboard"><svg class="i" aria-hidden="true"><use href="#i-keyboard"/></svg></button>
   <button id="btnKeys" aria-pressed="false" aria-label="Keys: extra keys"><svg class="i" aria-hidden="true"><use href="#i-keys"/></svg></button>
-  <button id="btnVol" aria-pressed="false" aria-label="PC volume"><svg class="i" aria-hidden="true"><use href="#i-volume"/></svg></button>
+  <button id="btnVol" aria-pressed="false" aria-label="Sound and volume"><svg class="i" aria-hidden="true"><use href="#i-volume"/></svg></button>
   <button id="btnScreen" class="sep" aria-label="Show the PC screen on the phone"><svg class="i" aria-hidden="true"><use href="#i-screen"/></svg></button>
   <button id="btnZoom" aria-pressed="false" aria-label="Zoom mode: magnify on the phone only"><svg class="i" aria-hidden="true"><use href="#i-zoom"/></svg></button>
   <button id="btnFit" aria-label="Reset zoom" hidden>1×</button>
@@ -74,6 +84,8 @@
     <label>Pointer speed <input id="sens" type="range" min="0.5" max="5" step="0.1"></label>
     <label>Scroll speed <input id="scroll" type="range" min="0.5" max="4" step="0.1"></label>
     <label>Stats for nerds <input id="showStats" type="checkbox" role="switch"></label>
+    <label id="fullRow" hidden>Full screen <input id="full" type="checkbox" role="switch"></label>
+    <div class="line"><span>Files</span><button id="btnFiles">Open</button></div>
     <div id="renewRow" class="line" hidden><span id="renewText"></span><button id="btnRenew">Renew</button></div>
     <details class="help">
       <summary>How it works</summary>
@@ -81,12 +93,14 @@
       <dt><svg class="i" aria-hidden="true"><use href="#i-trackpad"/></svg>Trackpad</dt><dd>Drag to move, tap to click. Hold, then drag to grab things.<br>Two fingers: tap to right-click, drag to scroll, pinch to zoom.<br>Three fingers: tap for the keyboard.</dd>
       <dt><svg class="i" aria-hidden="true"><use href="#i-touch"/></svg>Touch</dt><dd>Tap where you want to click, twice to open. Drag to drag. Hold to right-click.<br>Two fingers: tap to right-click, drag to scroll what's under them, pinch to zoom.</dd>
       <dt><svg class="i" aria-hidden="true"><use href="#i-keys"/></svg>Keys</dt><dd>Esc, arrows (hold to repeat) and shortcuts such as Copy and Paste. Tap Ctrl, Alt, Shift or Win, then a key, a click or a drag.</dd>
-      <dt><svg class="i" aria-hidden="true"><use href="#i-volume"/></svg>Volume</dt><dd>Changes or mutes your PC's volume. iPhones don't let web apps see the side buttons.</dd>
+      <dt><svg class="i" aria-hidden="true"><use href="#i-volume"/></svg>Sound</dt><dd>Hear your PC here: choose PC, Phone or Both. On <b>Phone</b> the side buttons set the volume. On <b>PC</b> use the slider, because phones don't let web apps see the side buttons.</dd>
       <dt><svg class="i" aria-hidden="true"><use href="#i-screen"/></svg>Screen</dt><dd>Turns the picture off when you only need the trackpad and keyboard. Your PC then stops capturing its screen.</dd>
       <dt><svg class="i" aria-hidden="true"><use href="#i-zoom"/></svg>Zoom</dt><dd>Magnifies on your phone only. Pinch, drag to look around, double-tap for in and out. Tap Zoom again to control the PC.</dd>
       <dt><svg class="i" aria-hidden="true"><use href="#i-paste"/></svg>Clipboard</dt><dd>Text you copy on the PC reaches your phone at your next touch. To send text the other way: Keys, then <b>Paste from phone</b>.</dd>
+      <dt><svg class="i" aria-hidden="true"><use href="#i-file"/></svg>Files</dt><dd>Keys, then <b>Files</b>. What you send lands in your PC's Downloads. To get a file, copy it on the PC first, or pick one of the newest downloads.</dd>
       </dl>
     </details>
+    <div id="installRow" class="line" hidden><span>Full-screen app</span><button id="btnInstall">Install</button></div>
     <p id="a2hs" class="help" hidden></p>
     <div class="row">
       <button id="btnReconnect">Reconnect</button>
@@ -104,6 +118,19 @@
   </div>
 </div>
 
+<div id="fileSheet" class="sheet" hidden>
+  <div class="card" role="dialog" aria-modal="true" aria-labelledby="fileTitle" tabindex="-1">
+    <h2 id="fileTitle">Files</h2>
+    <button id="fileSend" class="wide">Send to PC</button>
+    <input id="filePick" type="file" multiple hidden>
+    <ul id="fileUp" class="files" aria-label="Sending"></ul>
+    <h3>Get from PC</h3>
+    <p id="fileNote" role="status"></p>
+    <ul id="fileList" class="files" aria-label="On your PC"></ul>
+    <div class="row"><button id="fileAgain">Refresh</button><button id="fileClose" class="primary">Done</button></div>
+  </div>
+</div>
+
 <div id="pasteSheet" class="sheet" hidden>
   <div class="card" role="dialog" aria-modal="true" aria-labelledby="pasteTitle">
     <h2 id="pasteTitle">Paste from phone</h2>
@@ -118,5 +145,6 @@
 
 <script src="/cursor.js"></script>
 <script src="/app.js"></script>
+<script src="/extras.js"></script>
 </body>
 </html>

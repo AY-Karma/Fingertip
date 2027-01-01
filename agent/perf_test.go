@@ -405,6 +405,7 @@ func agentSession(t testing.TB, offer webrtc.SessionDescription, answer func(web
 	if err := pc.SetRemoteDescription(offer); err != nil {
 		t.Fatal(err)
 	}
+	s.sound.track = addSoundTrack(pc, offer)
 	ans, err := pc.CreateAnswer(nil)
 	if err != nil {
 		t.Fatal(err)

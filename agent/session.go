@@ -173,12 +173,17 @@ var lastSentTS atomic.Uint32
 
 func (c sentClock) NewInterceptor(string) (interceptor.Interceptor, error) { return c, nil }
 
-func (sentClock) BindLocalStream(_ *interceptor.StreamInfo, w interceptor.RTPWriter) interceptor.RTPWriter {
+func (sentClock) BindLocalStream(info *interceptor.StreamInfo, w interceptor.RTPWriter) interceptor.RTPWriter {
+	if isSound(info) {
+		return w
+	}
 	return interceptor.RTPWriterFunc(func(h *rtp.Header, b []byte, a interceptor.Attributes) (int, error) {
 		lastSentTS.Store(h.Timestamp)
 		return w.Write(h, b, a)
 	})
 }
+
+func isSound(info *interceptor.StreamInfo) bool { return strings.HasPrefix(info.MimeType, "audio/") }
 
 type session struct {
 	id           int
@@ -188,6 +193,7 @@ type session struct {
 	in           *inputState
 	ptr          *pointerState // pointer moves (pointer.go)
 	vol          volumeState   // the volume slider (volume.go)
+	sound        soundState    // the PC's sound on the phone (sound.go)
 	unprioritize func()        // ends the Wi-Fi priority (wifi_windows.go); guarded by mu
 	sentBefore   int64         // bytes sent up to the last quality report; guarded by mu
 	lastReport   time.Time     // of the phone's last quality report; guarded by mu
@@ -316,6 +322,7 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+	sound := addSoundTrack(pc, offer)
 	if r.Context().Err() != nil { // the phone gave up, and may be connected again already
 		pc.Close()
 		return
@@ -329,6 +336,7 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 	s := &session{id: nextID, pc: pc, track: track, ff: ff, enc: enc, in: &inputState{}, ptr: &pointerState{move: moveRelative, place: moveAbsolute, scroll: wheel}, ladder: buildLadder(enc), offerAt: time.Now()}
 	s.rc = rateCtl{idx: max(min(startRung(), len(s.ladder)-1), linkRung(s.ladder, mbps), awayRung(s.ladder, link)), upWait: 6}
 	s.wantCfg = s.ladder[s.rc.idx]
+	s.sound.track = sound
 	s.screenOff = r.Header.Get("X-Screen") == "off"
 	s.phoneDraws = r.Header.Get("X-Cursor") == "on" && canReadPointer()
 	s.mouseInVideo = !s.phoneDraws
@@ -369,6 +377,8 @@ func handleOffer(w http.ResponseWriter, r *http.Request, rtc *rtcAPI, ff string)
 		case webrtc.PeerConnectionStateConnected:
 			go s.prioritize()
 			go s.markConnected()
+			filePace.setLive(true)
+			pictureHold.Store(0)
 			go s.cursorLoop()
 			go s.clipLoop()
 		case webrtc.PeerConnectionStateDisconnected:
@@ -484,6 +494,12 @@ func (s *session) handleCtl(dc *webrtc.DataChannel, data []byte) {
 		go s.close("phone left")
 	case "q": // connection report, about once a second
 		s.onQuality(m.Q)
+	case "hold": // the phone's sound is this late (ms), so the picture waits for it
+		hold := uint32(min(maxHold, max(0, m.X)) / 10)
+		pictureHold.Store(hold)
+		log.Printf("[s%d] in step: the phone's sound waits %.0f ms, its picture %.0f ms; holding the picture back %d ms", s.id, m.Y, m.DY, hold*10)
+	case "net": // the ping time while the picture is off, for file transfers
+		filePace.pinged(m.X, time.Now())
 	case "kf": // the phone's picture is stuck
 		s.requestKeyframe("phone picture stuck")
 	case "follow": // the phone is zoomed in and wants to know where the mouse is
@@ -497,6 +513,9 @@ func (s *session) handleCtl(dc *webrtc.DataChannel, data []byte) {
 		s.vol.request(dc, &m.X, &off)
 	case "mute":
 		s.vol.request(dc, nil, &m.D)
+	case "sound": // where the PC's sound plays: "pc", "phone" or "both"
+		log.Printf("[s%d] sound on: %.10s", s.id, m.S)
+		s.sound.request(s.ff, m.S, s.tellSound)
 	case "clip": // phone clipboard -> PC clipboard
 		s.onClipChunk(m)
 	}
@@ -517,6 +536,7 @@ func (s *session) close(why string) {
 	s.in.releaseAll() // never leave a key or mouse button stuck down
 	live.kill()
 	next.kill()
+	s.sound.end()
 	if unprioritize != nil {
 		unprioritize()
 	}
@@ -535,6 +555,10 @@ func (s *session) close(why string) {
 	curMu.Lock()
 	if cur == s {
 		cur = nil
+	}
+	if cur == nil {
+		filePace.setLive(false)
+		pictureHold.Store(0)
 	}
 	lastRung, lastRungAt = rung, time.Now()
 	curMu.Unlock()

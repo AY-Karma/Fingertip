@@ -63,6 +63,9 @@ func (s *session) clipLoop() {
 		phones := s.clipOwnSeq != own
 		s.mu.Unlock()
 		clipMu.Unlock()
+		if txt == "" && !phones && hasCopiedFiles() {
+			dc.SendText(`{"t":"files"}`) // the phone can get them (files.go)
+		}
 		if txt == "" || phones { // no text, or the phone's text arrived just now
 			continue
 		}

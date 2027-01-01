@@ -18,8 +18,13 @@ const cfg = {
   sens: store.get('sens', 2.2),
   scroll: store.get('scroll', 1.5),
   stats: store.get('stats', false),
+  full: store.get('full', false), // Android only
   screen: store.get('screen', true), // false: input only, the PC sends no picture
 };
+
+// Android phones shake a little when a hold is taken; iPhones don't let web apps.
+const buzz = () => { try { if (navigator.vibrate) navigator.vibrate(12); } catch {} };
+const android = /Android/i.test(navigator.userAgent);
 
 // ---------- pairing ----------
 // This phone's own key. The PC hands it out once, after someone there said yes.
@@ -37,9 +42,9 @@ function needPairing(expired) {
   // before adding the icon would mean doing it twice.
   const app = navigator.standalone || matchMedia('(display-mode: standalone)').matches;
   $('pairText').innerHTML = expired ? 'For safety, your PC asks again every 14 days. Tap the button, then click Yes on your PC if the codes match.'
-    : app ? 'Your PC will ask if this phone may connect.'
+    : app || android /* Chrome and its Home Screen apps share the key */ ? 'Your PC will ask if this phone may connect.'
     : 'First add Fingertip to your Home Screen: ' + homeScreenSteps() + '. Then open it from there and pair.<br><br>To use it in the browser instead, pair here.';
-  btnPair.classList.toggle('primary', !!(app || expired));
+  btnPair.classList.toggle('primary', !!(app || android || expired));
   pairSheetFor(false);
 }
 // The same sheet pairs a new phone and renews one before its 14 days are over.
@@ -102,9 +107,9 @@ $('btnPairLater').onclick = () => { if (!pairing) { pairSheet.hidden = true; sto
 let statusText = '', flashText = '', warnText = '', shownStatus = '', flashTimer = 0;
 function setStatus(t) { statusText = t; renderStatus(); }
 // flash shows a short note over the status, which is still there when it ends.
-function flash(t) {
+function flash(t, ms = 1200) {
   flashText = t; renderStatus();
-  clearTimeout(flashTimer); flashTimer = setTimeout(() => { flashText = ''; renderStatus(); }, 1200);
+  clearTimeout(flashTimer); flashTimer = setTimeout(() => { flashText = ''; renderStatus(); }, ms);
 }
 function renderStatus() {
   // A weak-Wi-Fi warning shows only as a small yellow dot in the corner.
@@ -150,6 +155,10 @@ async function connect() {
   fetch('/ready', { cache: 'no-store' }).catch(() => {}); // opens the secure connection now, so the offer needn't wait for it
   const myPc = pc = new RTCPeerConnection({ iceServers: [] });
   const tr = myPc.addTransceiver('video', { direction: 'recvonly' });
+  // Sound is agreed on from the start, as adding it later would take a new handshake.
+  // The PC sends none until it's asked to.
+  sound.gone();
+  try { myPc.addTransceiver('audio', { direction: 'recvonly' }); } catch {}
   let noH264 = false;
   try {
     const caps = RTCRtpReceiver.getCapabilities('video').codecs.filter((c) => /h264/i.test(c.mimeType));
@@ -163,6 +172,7 @@ async function connect() {
   dc.onopen = () => {
     view.wants = false; view.askCursor();
     endWord(); // what was typed before now didn't reach the PC
+    sound.apply();
     send({ t: 'screen', d: cfg.screen }); // in case it was switched while connecting
     ping(); pingTimer = setInterval(ping, 500);
     clearInterval(statsTimer); statsTimer = setInterval(report, 1000);
@@ -179,6 +189,8 @@ async function connect() {
     else if (m.t === 'cur') view.follow(m.x, m.y);
     else if (m.t === 'clip') clipFromPC(m);
     else if (m.t === 'vol') volFromPC(m);
+    else if (m.t === 'sound') sound.failed();
+    else if (m.t === 'files') filesCopied();
     else if (m.t === 'taken') onTaken();
     else if (m.t === 'rate') { S.rate = m; renderStatus(); }
     else if (m.t === 'pong') {
@@ -187,6 +199,7 @@ async function connect() {
   };
   ptrDc.onmessage = dc.onmessage; // answers to pings
   myPc.ontrack = (e) => {
+    if (e.track.kind === 'audio') { sound.stream = new MediaStream([e.track]); return; }
     const r = e.receiver;
     try { if ('playoutDelayHint' in r) r.playoutDelayHint = 0; } catch {}
     try { if ('jitterBufferTarget' in r) r.jitterBufferTarget = 0; } catch {}
@@ -202,7 +215,10 @@ async function connect() {
   };
   let limit = 0;
   try {
-    await myPc.setLocalDescription(await myPc.createOffer());
+    const offer = await myPc.createOffer();
+    // Browsers play Opus in mono unless their offer asks for stereo.
+    const sdp = offer.sdp.replace(/(a=fmtp:\d+ [^\r\n]*useinbandfec=1)(?![^\r\n]*stereo)/, '$1;stereo=1');
+    try { await myPc.setLocalDescription({ type: 'offer', sdp }); } catch { await myPc.setLocalDescription(offer); }
     // The PC is on the same Wi-Fi, so the phone's own local address is all it
     // needs. Go shortly after the first one is known instead of waiting for every
     // network (cellular too) to finish. The short wait collects the phone's other
@@ -298,7 +314,7 @@ function teardown(leaving = false) {
   sessionId = '';
   if (offerReq) offerReq.abort();
   if (pc) { const old = pc; pc = null; try { old.close(); } catch {} }
-  dc = ptrDc = null; out.reset(); pointer.reset();
+  dc = ptrDc = null; sound.gone(); out.reset(); pointer.reset();
   S.rtt = S.rttMax = S.weak = S.since = 0; S.pings = []; S.rate = null; S.stuck = 0; prevStats = null; speeds.length = 0;
 }
 
@@ -351,12 +367,13 @@ function shownFrame() {
 async function report() {
   if (!isOpen() || pc.connectionState !== 'connected') { warnText = ''; renderStatus(); showStatsBox(false); return; }
   if (now() - S.since > 10000) retry = 0; // it lasts (no picture may come: screen off)
-  if (!cfg.screen) { warnWeak(worstRtt() > 80); prevStats = null; renderStatus(); showStatsBox(false); return; } // no picture to measure
+  if (!cfg.screen) { const rtt = worstRtt(); send({ t: 'net', x: rtt }); warnWeak(rtt > 80); prevStats = null; renderStatus(); showStatsBox(false); return; } // no picture to measure
   const myPc = pc, stats = await myPc.getStats().catch(() => null); // fails if it's just closing
   if (!stats || myPc !== pc || !isOpen() || !cfg.screen) return; // left, reconnected or screen off meanwhile
-  let inb = null, pair = null;
+  let inb = null, pair = null, snd = null;
   stats.forEach((s) => {
     if (s.type === 'inbound-rtp' && s.kind === 'video') inb = s;
+    if (s.type === 'inbound-rtp' && s.kind === 'audio') snd = s;
     if (s.type === 'candidate-pair' && (s.nominated || s.selected) && s.state === 'succeeded') pair = s;
   });
   if (!inb) return;
@@ -371,7 +388,9 @@ async function report() {
   const decoded = d('framesDecoded'), fps = decoded / dt;
   const mbps = (d('bytesReceived') * 8) / dt / 1e6;
   const de = d('jitterBufferEmittedCount');
-  const jb = de > 0 ? (d('jitterBufferDelay') / de) * 1000 : 0;
+  const waits = de > 0 ? (d('jitterBufferDelay') / de) * 1000 : 0;
+  const jb = Math.max(0, waits - sound.hold); // only what the Wi-Fi causes
+  sound.match(snd, waits);
   const iceRtt = pair && pair.currentRoundTripTime != null ? pair.currentRoundTripTime * 1000 : null;
   const rtt = worstRtt() || iceRtt || 0;
   send({ t: 'q', q: { pk: recv, ls: lost, nk: d('nackCount'), jb, rtt, fz: d('freezeCount'), kbps: mbps * 1000,
@@ -407,7 +426,7 @@ function nerdStats(inb, codec, { d, decoded, fps, mbps, jb, rtt, lossPct }) {
     ['Codec', list(codec ? codec.mimeType.replace('video/', '') : 'H264', profile && profile[1], r && r.enc)],
     ['Speed', `${mbps.toFixed(1)} Mbit/s` + (r ? `, limit ${(r.kbps / 1000).toFixed(1)} of ${top.toFixed(0)}` : '')],
     ['Activity', graph],
-    ['Delay', list(`network ${rtt.toFixed(0)}`, `buffer ${jb.toFixed(0)}`, has('totalDecodeTime') && `decode ${(each('totalDecodeTime') * 1000).toFixed(1)}`) + ' ms'],
+    ['Delay', list(`network ${rtt.toFixed(0)}`, `buffer ${jb.toFixed(0)}`, sound.hold && `sound ${sound.late.toFixed(0)}, picture held ${sound.hold}`, has('totalDecodeTime') && `decode ${(each('totalDecodeTime') * 1000).toFixed(1)}`) + ' ms'],
     ['Packets', list(`${inb.packetsLost || 0} lost (${lossPct.toFixed(1)}% now)`, has('nackCount') && inb.nackCount + ' resent')],
     ['Picture', list(has('qpSum') && decoded && `QP ${each('qpSum').toFixed(0)}`, has('keyFramesDecoded') && 'keyframes ' + inb.keyFramesDecoded, inb.pliCount && 'repairs ' + inb.pliCount)],
     ['Session', list(`${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`, `${(inb.bytesReceived / 1e6).toFixed(1)} MB`, cfg.mode, `zoom ${view.z.toFixed(2)}×`)],
@@ -681,9 +700,9 @@ surface.addEventListener('touchstart', (e) => {
     const mine = g;
     g.hold = setTimeout(() => {
       if (g !== mine || g.moved || gesture.kind !== 'one') return;
-      if (cfg.mode === 'touch') { out.put(g.x0, g.y0); click('r'); gesture.kind = 'done'; } // hold = right-click
+      if (cfg.mode === 'touch') { out.put(g.x0, g.y0); click('r'); buzz(); gesture.kind = 'done'; } // hold = right-click
       else if (Math.hypot(g.lx - g.x0, g.ly - g.y0) > 5) startMove(); // moving slowly, not holding
-      else { g.dragging = true; button('l', true); flash('Dragging: lift to drop'); } // hold = grab
+      else { g.dragging = true; button('l', true); buzz(); flash('Dragging: lift to drop'); } // hold = grab
     }, HOLD_MS);
   } else if (p.length === 2 && was !== 'three' && was !== 'done') {
     letGo();
@@ -914,6 +933,7 @@ const KEY_BAR = [
   ['Copy', () => send({ t: 'combo', mods: [VK.Ctrl], s: 'c' }), true],
   ['Paste', () => send({ t: 'combo', mods: [VK.Ctrl], s: 'v' })],
   ['Paste from phone', () => openPaste()],
+  ['Files', () => openFiles()],
   ['Undo', () => send({ t: 'combo', mods: [VK.Ctrl], s: 'z' })],
   ['Start', () => send({ t: 'combo', mods: [], vk: VK.Win })],
   ['Switch app', () => send({ t: 'combo', mods: [VK.Alt], vk: VK.Tab })],
@@ -1031,10 +1051,15 @@ function openSheet(el, first) {
 }
 function closeSheet(el) { el.hidden = true; if (opener) opener.focus({ preventScroll: true }); opener = null; bumpToolbar(); }
 document.addEventListener('keydown', (e) => {
-  if (e.key !== 'Escape' || (sheet.hidden && pasteSheet.hidden)) return;
+  if (e.key !== 'Escape' || !closeOpenSheet()) return;
   e.preventDefault(); e.stopPropagation(); // not for the PC
-  if (sheet.hidden) closePaste(); else closeSheet(sheet);
 }, true);
+function closeOpenSheet() {
+  if (!pairSheet.hidden && !$('btnPairLater').hidden) { $('btnPairLater').click(); return true; }
+  const open = [sheet, pasteSheet, $('fileSheet')].find((el) => !el.hidden);
+  if (open === pasteSheet) closePaste(); else if (open) closeSheet(open);
+  return !!open;
+}
 function showKeys(on) {
   if (on && !$('volume').hidden) showVolume(false); // they share a place
   $('keys').hidden = !on;
@@ -1050,14 +1075,74 @@ let hideTimer = 0;
 function bumpToolbar() {
   clearTimeout(hideTimer);
   hideTimer = setTimeout(() => {
-    if ($('keys').hidden && $('volume').hidden && !kbdOpen && sheet.hidden && pasteSheet.hidden && !$('toolbar').querySelector(':focus-visible')) showToolbar(false);
+    if ($('keys').hidden && $('volume').hidden && !kbdOpen && sheet.hidden && pasteSheet.hidden && $('fileSheet').hidden && !$('toolbar').querySelector(':focus-visible')) showToolbar(false);
   }, HIDE_MS);
 }
 $('toolbar').addEventListener('pointerdown', bumpToolbar);
 $('keys').addEventListener('pointerdown', bumpToolbar);
 
+// ---------- sound ----------
+// Where the PC's sound plays: on the PC, on this phone (the PC is muted then) or on
+// both. Off, nothing of it runs on either side. The sound has a player of its own:
+// in the picture's, the browser would hold back the picture to match.
+const audio = new Audio();
+const sound = {
+  where: store.get('sound', 'pc'), stream: null, blocked: false, asked: false, turn: 0,
+  hold: 0, before: null, late: 0, silent: 0, told: 0,
+  // match keeps the picture in step with the sound. The phone buffers sound against
+  // unsteady Wi-Fi, so the PC has the picture wait as long, while there is sound.
+  // The pointer is drawn here and doesn't wait.
+  match(s, picture) {
+    const b = this.before; this.before = s;
+    const n = s && b && s.id === b.id ? s.jitterBufferEmittedCount - b.jitterBufferEmittedCount : 0;
+    const on = this.asked && !audio.paused && n > 0 && s.packetsReceived - b.packetsReceived > 10;
+    // 40: the sound's way into a packet and out of the phone's speaker, beyond the picture's.
+    this.silent = on ? 0 : this.silent + 1;
+    if (!on && this.asked && this.hold && this.silent < 6) return; // a short silence
+    this.late = on ? ((s.jitterBufferDelay - b.jitterBufferDelay) / n) * 1000 : 0;
+    const hold = on ? Math.min(300, Math.round((this.late + 40) / 10) * 10) : 0;
+    const same = hold === this.hold || (hold && this.hold && Math.abs(hold - this.hold) < 30); // small steps aren't worth a hitch
+    if (same && (!hold || ++this.told % 15 !== 5)) return; // now and then, the PC's log hears how it went
+    if (!send({ t: 'hold', x: same ? this.hold : hold, y: Math.round(this.late), dy: Math.round(picture) }) || same) return;
+    this.hold = hold; this.told = 0;
+    const r = pc.getReceivers()[0]; // for browsers that don't follow the PC's wish
+    try { if (r && 'jitterBufferTarget' in r) r.jitterBufferTarget = hold; } catch {}
+  },
+  gone() { this.hold = this.late = this.silent = 0; this.before = null; this.turn++; this.stream = null; this.asked = this.blocked = false; audio.pause(); audio.srcObject = null; },
+  apply() {
+    const turn = ++this.turn, on = this.where !== 'pc' && !!this.stream;
+    this.blocked = false;
+    try { navigator.audioSession.type = on ? 'playback' : 'auto'; } catch {} // or the iPhone's silent switch would mute it
+    if (!on) {
+      audio.pause(); audio.srcObject = null;
+      if (this.asked) send({ t: 'sound', s: 'pc' });
+      this.asked = false;
+      return;
+    }
+    if (audio.srcObject !== this.stream) audio.srcObject = this.stream;
+    this.asked = send({ t: 'sound', s: 'both' });
+    audio.play().then(() => {
+      if (turn === this.turn && this.where === 'phone') send({ t: 'sound', s: 'phone' }); // only mute the PC once the phone plays
+    }, (err) => {
+      if (turn !== this.turn || err.name !== 'NotAllowedError') return;
+      send({ t: 'sound', s: 'pc' }); this.asked = false;
+      this.blocked = true; flash('Touch the screen to hear your PC', 3000); // browsers want a touch first
+    });
+  },
+  set(where) { this.where = where; store.set('sound', where); this.draw(); this.apply(); },
+  failed() { this.where = 'pc'; this.draw(); this.apply(); flash("Your PC can't send its sound right now", 3000); },
+  draw() {
+    document.querySelectorAll('[data-sound]').forEach((b) => mark(b, b.dataset.sound === this.where));
+    $('volRow').hidden = this.where === 'phone'; $('volHint').hidden = this.where !== 'phone';
+  },
+};
+document.querySelectorAll('[data-sound]').forEach((b) => (b.onclick = () => sound.set(b.dataset.sound)));
+document.addEventListener('touchend', () => { // also after a phone call stopped it
+  if (sound.blocked || (sound.asked && audio.paused && audio.srcObject)) sound.apply();
+}, true);
+
 // ---------- PC volume ----------
-// iPhone browsers keep the side buttons to themselves (no event, and a page's
+// Phone browsers keep the side buttons to themselves (no event, and a page's
 // volume is read-only), so this is a slider of our own. The PC is asked where it
 // stands only while the slider is open.
 const vol = $('vol');
@@ -1074,7 +1159,7 @@ function showVolume(on) {
 }
 function volFromPC(m) {
   if (performance.now() - volTouched < 400) return; // an older answer would pull the slider back
-  vol.disabled = $('btnMute').disabled = !m.ok;
+  vol.disabled = $('btnMute').disabled = $('volDown').disabled = $('volUp').disabled = !m.ok;
   if (!m.ok) { $('volText').textContent = 'No sound'; return; }
   vol.value = Math.round(m.x * 100); volMuted = m.d;
   drawVolume();
@@ -1088,6 +1173,7 @@ vol.oninput = () => {
   drawVolume();
   volRaf = volRaf || requestAnimationFrame(() => { volRaf = 0; send({ t: 'volset', x: vol.value / 100 }); });
 };
+for (const [id, by] of [['volDown', -5], ['volUp', 5]]) $(id).onclick = () => { vol.value = +vol.value + by; vol.oninput(); };
 $('btnMute').onclick = () => {
   volTouched = performance.now(); volMuted = !volMuted;
   drawVolume(); send({ t: 'mute', d: volMuted });
@@ -1143,6 +1229,7 @@ $('btnSettings').onclick = () => {
   $('sens').value = cfg.sens; $('scroll').value = cfg.scroll; $('showStats').checked = cfg.stats;
   const a2 = $('a2hs');
   a2.hidden = !!navigator.standalone || matchMedia('(display-mode: standalone)').matches;
+  $('fullRow').hidden = !android || !document.fullscreenEnabled; $('full').checked = cfg.full;
   a2.innerHTML = 'Tip: ' + homeScreenSteps() + ' to open Fingertip full screen, like an app.';
   $('renewRow').hidden = !pairedUntil;
   $('renewText').textContent = 'Paired for another ' + daysText(pairedUntil - Date.now());
@@ -1156,6 +1243,7 @@ $('btnClose').onclick = () => closeSheet(sheet);
 $('btnRenew').onclick = () => { closeSheet(sheet); renewSheet(); };
 sheet.addEventListener('click', (e) => { if (e.target === sheet) closeSheet(sheet); });
 
+sound.draw();
 setMode(cfg.mode);
 setScreen(cfg.screen);
 view.layout();

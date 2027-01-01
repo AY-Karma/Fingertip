@@ -781,6 +781,8 @@ type quality struct {
 
 // onLink is called several times a second while the stream runs (see linkwatch.go).
 func (s *session) onLink(v linkView) {
+	filePace.heard(v.queue, time.Now())
+	v = filePace.whole(v, time.Now())
 	s.mu.Lock()
 	if s.closed || s.live == nil || len(s.ladder) < 2 || !brakes(s.enc) || brakeOff.Load() {
 		s.mu.Unlock()
@@ -808,6 +810,7 @@ func (s *session) onLink(v linkView) {
 }
 
 func (s *session) onQuality(q quality) {
+	filePace.pinged(q.Rtt, time.Now())
 	s.mu.Lock()
 	s.shownTS = q.Ts
 	if s.closed || s.screenOff || len(s.ladder) < 2 {

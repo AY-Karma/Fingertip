@@ -76,8 +76,8 @@ powershell -NoProfile -Command "$d=(Get-Location).Path; $p=[Environment]::GetEnv
 
 Then on the phone:
 
-1. **Scan the QR code** in the PC's window with the camera and follow the steps. Once per phone, you install your PC's certificate and turn on trust for it, which makes the connection private. On an iPhone, use Safari for this.
-2. **Open Fingertip and add it to your Home Screen.** The page shows the steps for your browser.
+1. **Scan the QR code** in the PC's window with the camera and follow the steps. Once per phone, you install your PC's certificate and turn on trust for it, which makes the connection private. On an iPhone, use Safari for this. On Android, use Chrome.
+2. **Open Fingertip and add it to your Home Screen.** The page shows the steps for your browser. On Android you can pair first and install it later: Settings in Fingertip, then **Install**.
 3. **Open it from the new icon and tap Pair this phone.** Your PC asks if you want to allow it. Check that both show the same code and click **Yes**. After that you just tap the icon. For safety, your PC asks again every 14 days.
 
 > [!IMPORTANT]
@@ -127,7 +127,7 @@ Pairing lasts 14 days, and renewing it needs a click on the PC. Renew it in the 
 |---|---|
 | PC | Windows 10 or 11 |
 | Video encoder | Picked on its own at start. NVIDIA (NVENC), AMD (AMF) and Intel (Quick Sync) graphics encode on the graphics chip. Without one, the CPU encodes at 30 fps, which costs more CPU. |
-| Phone | iPhone with Safari, Chrome, Edge or Firefox. Android with Chrome should work the same way. |
+| Phone | iPhone with Safari, Chrome, Edge or Firefox. Android with Chrome, which adds a full screen switch and a short vibration when you grab something. Android has only been tried in a simulated browser. |
 | Network | Phone and PC on the same Wi-Fi, or both in your own Tailscale network |
 
 > [!WARNING]
@@ -215,9 +215,31 @@ While the phone's keyboard is open, the picture moves up so the PC's mouse point
 </details>
 
 <details name="controls">
-<summary><b>Volume</b>. Change the PC's volume.</summary>
+<summary><b>Sound</b>. Hear the PC on your phone, or change its volume.</summary>
 
-Tap the speaker icon, then drag the slider or tap Mute. It moves the same volume as the Windows taskbar. The phone's side buttons can't do this: iPhone browsers don't let a page see them.
+Tap the speaker icon and choose where the sound plays. The phone remembers it.
+
+| Sound on | What happens | Volume |
+|---|---|---|
+| **PC** | The phone gets no sound, and nothing for it runs. | The slider, − and +, or Mute. They move the same volume as the Windows taskbar. |
+| **Phone** | The PC is muted and the phone plays. Leaving Fingertip unmutes the PC. | The phone's side buttons |
+| **Both** | Both play. The phone is slightly behind. | Side buttons for the phone, slider for the PC |
+
+The side buttons can't change the PC's volume, because phone browsers don't tell a page about them.
+
+</details>
+
+<details name="controls">
+<summary><b>Files</b>. Send them either way.</summary>
+
+Tap Keys, then **Files**.
+
+| From | To | How |
+|---|---|---|
+| Phone | PC | **Send to PC**, then pick photos or files. They land in Downloads and never replace a file there. Keep Fingertip open until they're done. |
+| PC | Phone | Copy the files in Explorer, or use one of the 10 newest in Downloads. Tap **Get**. On an iPhone, then tap **Save**. |
+
+Folders can't be sent. While the picture is running, files go slower so that it stays smooth.
 
 </details>
 
@@ -229,7 +251,7 @@ Tap the speaker icon, then drag the slider or tap Mute. It moves the same volume
 | PC | Phone | Copy text on the PC, then touch the phone screen once. "Copied from PC" flashes. |
 | Phone | PC | Keys, then **Paste from phone**. Tap your phone's own **Paste** button when it appears. It's pasted where the PC's cursor is. |
 
-Only text syncs. Phone browsers let a page write the clipboard only right after a touch, and won't let it read the clipboard by itself, so each direction takes one tap.
+This is for text; for the rest see Files. Phone browsers let a page write the clipboard only right after a touch, and won't let it read the clipboard by itself, so each direction takes one tap.
 
 </details>
 
@@ -302,7 +324,7 @@ Pass these to `run.ps1`, `fingertip` or `Start Fingertip.cmd`.
 | The browser says the connection isn't private | The certificate isn't installed or trusted yet. Open `http://<your PC>:8080` and follow the steps. |
 | "Pair with your PC" appears again | This happens every 14 days, for safety, and after `-new-token`. You don't need to install the certificate again. Tap **Pair this phone** and click **Yes** on the PC. |
 | "Another device is using your PC" | Another phone or tab connected, and only one can at a time. Tap the screen to take the PC back. |
-| The phone shows "Tap to start" | The iPhone is in Low Power Mode, which stops video from starting on its own. Tap the button, or turn Low Power Mode off. |
+| The phone shows "Tap to start" | The phone's battery saver (Low Power Mode on an iPhone) stops video from starting on its own. Tap the button, or turn it off. |
 | Laggy, or the picture freezes | Move closer to the router, or try its other band (2.4 or 5 GHz) on the PC and the phone. Turn on **Stats for nerds** in Settings to see speed, loss and delay. |
 | A yellow dot in the corner | The Wi-Fi is weak, or the PC has lowered the quality to keep the picture smooth. It clears when the link improves. |
 | "No video encoder works on this PC" | Update the graphics driver. If it still fails, try `-encoder x264`. |
@@ -313,7 +335,7 @@ Pass these to `run.ps1`, `fingertip` or `Start Fingertip.cmd`.
 - Admin prompts (UAC) and the lock screen can't be controlled yet.
 - One phone at a time. A new connection replaces the old one, and the old phone doesn't reconnect until you tap it or open the app again.
 - One monitor at a time. `-output` picks which.
-- No audio yet: sound plays on the PC. The clipboard syncs text only.
+- The phone's microphone can't be used on the PC.
 
 <details>
 <summary>Development</summary>
@@ -334,6 +356,9 @@ agent/
   monitor_windows.go   where the captured monitor is on the desktop
   clipsync.go          clipboard sync
   volume.go            the PC volume slider
+  sound.go             the PC's sound on the phone
+  sound_windows.go     records what Windows plays
+  files.go             files both ways, and their speed limit
   static.go            serves the phone page, compressed
   netguard.go          refuses devices outside the PC's network
   awake_windows.go     screen on when a phone connects, -awake
