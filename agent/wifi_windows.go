@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -28,7 +29,7 @@ var (
 	qosTrafficAudioVideo = uintptr(3)
 	qosNonAdaptiveFlow   = uintptr(2)
 	mediaConnsMu         sync.Mutex
-	mediaConns           []*net.UDPConn // the media sockets open now, one per address
+	mediaConns           []*mediaConn // the media sockets open now, one per address
 )
 
 // mediaNet is the normal network, but remembers the media sockets it opens.
@@ -51,16 +52,20 @@ func (n *mediaNet) ListenUDP(network string, addr *net.UDPAddr) (transport.UDPCo
 		return nil, err
 	}
 	mediaConnsMu.Lock()
-	mediaConns = append(mediaConns, c)
+	m := &mediaConn{UDPConn: c}
+	mediaConns = append(mediaConns, m)
 	mediaConnsMu.Unlock()
-	return &mediaConn{c}, nil
+	return m, nil
 }
 
 // mediaConn is a media socket that survives bad packets. Pion closes a socket
 // for good on any read error, and Windows reports one for a packet over 8 KB. So
 // one such packet, from any device on the network, would stop every phone from
 // connecting until Fingertip was restarted.
-type mediaConn struct{ *net.UDPConn }
+type mediaConn struct {
+	*net.UDPConn
+	last atomic.Pointer[netip.AddrPort] // where the newest packet went
+}
 
 func (c *mediaConn) ReadFrom(b []byte) (n int, from net.Addr, err error) {
 	for {
@@ -81,6 +86,10 @@ func (c *mediaConn) ReadFromAddrPort(b []byte) (n int, from netip.AddrPort, err 
 }
 
 func (c *mediaConn) WriteToAddrPort(b []byte, to netip.AddrPort) (int, error) {
+	if l := c.last.Load(); l == nil || *l != to {
+		now := to // to itself would become garbage for each packet
+		c.last.Store(&now)
+	}
 	return c.WriteToUDPAddrPort(b, to)
 }
 
@@ -97,16 +106,37 @@ func skipReadError(err error) bool {
 	return true
 }
 
+// sentTo is the address that packets from local to this port go to. An iPhone may
+// give a made-up name (something.local) instead of its address, and when the Wi-Fi
+// is slow that name is all the connection knows.
+func sentTo(local net.IP, port int) net.IP {
+	for _, c := range mediaConns {
+		if a, ok := c.LocalAddr().(*net.UDPAddr); ok && a.IP.Equal(local) {
+			if l := c.last.Load(); l != nil && int(l.Port()) == port {
+				return l.Addr().Unmap().AsSlice()
+			}
+		}
+	}
+	return nil
+}
+
 // prioritize marks everything sent from local to the phone as video until the
 // returned function is called. If it fails, the stream simply runs unmarked.
 func prioritize(local, phone *net.UDPAddr) (stop func()) {
 	stop = func() {}
-	to := phone.IP.To4()
-	if to == nil || procQOSCreateHandle.Find() != nil {
+	if procQOSCreateHandle.Find() != nil {
 		return stop
 	}
 	mediaConnsMu.Lock()
 	defer mediaConnsMu.Unlock()
+	if phone.IP == nil {
+		phone.IP = sentTo(local.IP, phone.Port)
+	}
+	to := phone.IP.To4()
+	if to == nil {
+		log.Printf("Wi-Fi priority off: the phone's address isn't known")
+		return stop
+	}
 	for _, c := range mediaConns {
 		if a, ok := c.LocalAddr().(*net.UDPAddr); !ok || !a.IP.Equal(local.IP) {
 			continue

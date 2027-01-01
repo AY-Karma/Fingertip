@@ -225,7 +225,7 @@ Tap the speaker icon and choose where the sound plays. The phone remembers it.
 | **Phone** | The PC is muted and the phone plays. Leaving Fingertip unmutes the PC. | The phone's side buttons |
 | **Both** | Both play. The phone is slightly behind. | Side buttons for the phone, slider for the PC |
 
-While the phone plays, its picture waits a little so that it matches the sound. The pointer doesn't wait. Bluetooth headphones add a delay of their own, which Fingertip can't see. Playing on the phone with the PC silent needs Windows 10 version 2004 or newer.
+The picture, the pointer and your taps never wait for the sound. If bad Wi-Fi makes the sound late, the late part is skipped, so it stays close to the picture. Bluetooth headphones add a delay of their own, which no app on this side can remove. Playing on the phone with the PC silent needs Windows 10 version 2004 or newer.
 
 The side buttons can't change the PC's volume, because phone browsers don't tell a page about them.
 
@@ -360,6 +360,7 @@ agent/
   volume.go            the PC volume slider
   sound.go             the PC's sound on the phone
   sound_windows.go     records what Windows plays
+  soundcode.go         packs it for the way to the phone
   files.go             files both ways, and their speed limit
   static.go            serves the phone page, compressed
   netguard.go          refuses devices outside the PC's network

@@ -155,10 +155,6 @@ async function connect() {
   fetch('/ready', { cache: 'no-store' }).catch(() => {}); // opens the secure connection now, so the offer needn't wait for it
   const myPc = pc = new RTCPeerConnection({ iceServers: [] });
   const tr = myPc.addTransceiver('video', { direction: 'recvonly' });
-  // Sound is agreed on from the start, as adding it later would take a new handshake.
-  // The PC sends none until it's asked to.
-  sound.gone();
-  try { myPc.addTransceiver('audio', { direction: 'recvonly' }); } catch {}
   let noH264 = false;
   try {
     const caps = RTCRtpReceiver.getCapabilities('video').codecs.filter((c) => /h264/i.test(c.mimeType));
@@ -169,10 +165,15 @@ async function connect() {
   } catch {}
   dc = myPc.createDataChannel('ctl', { ordered: true });
   ptrDc = myPc.createDataChannel('ptr', { ordered: false, maxRetransmits: 0 }); // never waits for a lost packet
+  // Sound on a channel of its own, so neither the picture nor the pointer waits for it.
+  // The PC sends none until it's asked to.
+  const snd = myPc.createDataChannel('snd', { ordered: false, maxRetransmits: 0 });
+  snd.binaryType = 'arraybuffer';
+  snd.onopen = () => { if (myPc === pc) sound.opened(); };
+  snd.onmessage = (e) => { if (myPc === pc) sound.play(e.data); };
   dc.onopen = () => {
     view.wants = false; view.askCursor();
     endWord(); // what was typed before now didn't reach the PC
-    sound.apply();
     send({ t: 'screen', d: cfg.screen }); // in case it was switched while connecting
     ping(); pingTimer = setInterval(ping, 500);
     clearInterval(statsTimer); statsTimer = setInterval(report, 1000);
@@ -199,7 +200,6 @@ async function connect() {
   };
   ptrDc.onmessage = dc.onmessage; // answers to pings
   myPc.ontrack = (e) => {
-    if (e.track.kind === 'audio') { sound.stream = new MediaStream([e.track]); return; }
     const r = e.receiver;
     try { if ('playoutDelayHint' in r) r.playoutDelayHint = 0; } catch {}
     try { if ('jitterBufferTarget' in r) r.jitterBufferTarget = 0; } catch {}
@@ -216,9 +216,7 @@ async function connect() {
   let limit = 0;
   try {
     const offer = await myPc.createOffer();
-    // Browsers play Opus in mono unless their offer asks for stereo.
-    const sdp = offer.sdp.replace(/(a=fmtp:\d+ [^\r\n]*useinbandfec=1)(?![^\r\n]*stereo)/, '$1;stereo=1');
-    try { await myPc.setLocalDescription({ type: 'offer', sdp }); } catch { await myPc.setLocalDescription(offer); }
+    await myPc.setLocalDescription(offer);
     // The PC is on the same Wi-Fi, so the phone's own local address is all it
     // needs. Go shortly after the first one is known instead of waiting for every
     // network (cellular too) to finish. The short wait collects the phone's other
@@ -365,15 +363,15 @@ function shownFrame() {
   try { return pc.getReceivers()[0].getSynchronizationSources()[0]?.rtpTimestamp || 0; } catch { return 0; }
 }
 async function report() {
+  sound.check();
   if (!isOpen() || pc.connectionState !== 'connected') { warnText = ''; renderStatus(); showStatsBox(false); return; }
   if (now() - S.since > 10000) retry = 0; // it lasts (no picture may come: screen off)
   if (!cfg.screen) { const rtt = worstRtt(); send({ t: 'net', x: rtt }); warnWeak(rtt > 80); prevStats = null; renderStatus(); showStatsBox(false); return; } // no picture to measure
   const myPc = pc, stats = await myPc.getStats().catch(() => null); // fails if it's just closing
   if (!stats || myPc !== pc || !isOpen() || !cfg.screen) return; // left, reconnected or screen off meanwhile
-  let inb = null, pair = null, snd = null;
+  let inb = null, pair = null;
   stats.forEach((s) => {
     if (s.type === 'inbound-rtp' && s.kind === 'video') inb = s;
-    if (s.type === 'inbound-rtp' && s.kind === 'audio') snd = s;
     if (s.type === 'candidate-pair' && (s.nominated || s.selected) && s.state === 'succeeded') pair = s;
   });
   if (!inb) return;
@@ -388,9 +386,7 @@ async function report() {
   const decoded = d('framesDecoded'), fps = decoded / dt;
   const mbps = (d('bytesReceived') * 8) / dt / 1e6;
   const de = d('jitterBufferEmittedCount');
-  const waits = de > 0 ? (d('jitterBufferDelay') / de) * 1000 : 0;
-  const jb = Math.max(0, waits - sound.hold); // only what the Wi-Fi causes
-  sound.match(snd, waits);
+  const jb = de > 0 ? (d('jitterBufferDelay') / de) * 1000 : 0;
   const iceRtt = pair && pair.currentRoundTripTime != null ? pair.currentRoundTripTime * 1000 : null;
   const rtt = worstRtt() || iceRtt || 0;
   send({ t: 'q', q: { pk: recv, ls: lost, nk: d('nackCount'), jb, rtt, fz: d('freezeCount'), kbps: mbps * 1000,
@@ -426,7 +422,7 @@ function nerdStats(inb, codec, { d, decoded, fps, mbps, jb, rtt, lossPct }) {
     ['Codec', list(codec ? codec.mimeType.replace('video/', '') : 'H264', profile && profile[1], r && r.enc)],
     ['Speed', `${mbps.toFixed(1)} Mbit/s` + (r ? `, limit ${(r.kbps / 1000).toFixed(1)} of ${top.toFixed(0)}` : '')],
     ['Activity', graph],
-    ['Delay', list(`network ${rtt.toFixed(0)}`, `buffer ${jb.toFixed(0)}`, sound.hold && `sound ${sound.late.toFixed(0)}, picture held ${sound.hold}`, has('totalDecodeTime') && `decode ${(each('totalDecodeTime') * 1000).toFixed(1)}`) + ' ms'],
+    ['Delay', list(`network ${rtt.toFixed(0)}`, `buffer ${jb.toFixed(0)}`, sound.wait && `sound ${sound.wait.toFixed(0)}`, has('totalDecodeTime') && `decode ${(each('totalDecodeTime') * 1000).toFixed(1)}`) + ' ms'],
     ['Packets', list(`${inb.packetsLost || 0} lost (${lossPct.toFixed(1)}% now)`, has('nackCount') && inb.nackCount + ' resent')],
     ['Picture', list(has('qpSum') && decoded && `QP ${each('qpSum').toFixed(0)}`, has('keyFramesDecoded') && 'keyframes ' + inb.keyFramesDecoded, inb.pliCount && 'repairs ' + inb.pliCount)],
     ['Session', list(`${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`, `${(inb.bytesReceived / 1e6).toFixed(1)} MB`, cfg.mode, `zoom ${view.z.toFixed(2)}×`)],
@@ -1083,63 +1079,81 @@ $('keys').addEventListener('pointerdown', bumpToolbar);
 
 // ---------- sound ----------
 // Where the PC's sound plays: on the PC, on this phone (the PC is muted then) or on
-// both. Off, nothing of it runs on either side. The sound has a player of its own:
-// in the picture's, the browser would hold back the picture to match.
-const audio = new Audio();
+// both. Off, nothing of it runs on either side. player.js plays it, not the browser's
+// own WebRTC player: that one may fall behind by a second, and nothing can stop it.
 const sound = {
-  where: store.get('sound', 'pc'), stream: null, blocked: false, asked: false, turn: 0,
-  hold: 0, before: null, late: 0, silent: 0, told: 0,
-  // match keeps the picture in step with the sound. The phone buffers sound against
-  // unsteady Wi-Fi, so the PC has the picture wait as long, while there is sound.
-  // The pointer is drawn here and doesn't wait.
-  match(s, picture) {
-    const b = this.before; this.before = s;
-    const n = s && b && s.id === b.id ? s.jitterBufferEmittedCount - b.jitterBufferEmittedCount : 0;
-    const on = this.asked && !audio.paused && n > 0 && s.packetsReceived - b.packetsReceived > 10;
-    // 40: the sound's way into a packet and out of the phone's speaker, beyond the picture's.
-    this.silent = on ? 0 : this.silent + 1;
-    if (!on && this.asked && this.hold && this.silent < 6) return; // a short silence
-    this.late = on ? ((s.jitterBufferDelay - b.jitterBufferDelay) / n) * 1000 : 0;
-    const hold = on ? Math.min(300, Math.round((this.late + 40) / 10) * 10) : 0;
-    const same = hold === this.hold || (hold && this.hold && Math.abs(hold - this.hold) < 30); // small steps aren't worth a hitch
-    if (same && (!hold || ++this.told % 15 !== 5)) return; // now and then, the PC's log hears how it went
-    if (!send({ t: 'hold', x: same ? this.hold : hold, y: Math.round(this.late), dy: Math.round(picture) }) || same) return;
-    this.hold = hold; this.told = 0;
-    const r = pc.getReceivers()[0]; // for browsers that don't follow the PC's wish
-    try { if (r && 'jitterBufferTarget' in r) r.jitterBufferTarget = hold; } catch {}
-  },
-  gone() { this.hold = this.late = this.silent = 0; this.before = null; this.turn++; this.stream = null; this.asked = this.blocked = false; audio.pause(); audio.srcObject = null; },
-  apply() {
-    const turn = ++this.turn, on = this.where !== 'pc' && !!this.stream;
-    this.blocked = false;
+  where: store.get('sound', 'pc'), open: false, asked: 'pc', told: false,
+  ctx: null, node: null, taps: 0,
+  wait: 0, sum: null, // how it does here, for the stats and the PC's log
+
+  // sync brings the player and the PC in line with the choice. The PC sends, and
+  // goes silent, only while this phone really plays.
+  sync() {
+    const on = this.where !== 'pc';
     try { navigator.audioSession.type = on ? 'playback' : 'auto'; } catch {} // or the iPhone's silent switch would mute it
-    if (!on) {
-      audio.pause(); audio.srcObject = null;
-      if (this.asked) send({ t: 'sound', s: 'pc' });
-      this.asked = false;
-      return;
-    }
-    if (audio.srcObject !== this.stream) audio.srcObject = this.stream;
-    this.asked = send({ t: 'sound', s: 'both' });
-    audio.play().then(() => {
-      if (turn === this.turn && this.where === 'phone') send({ t: 'sound', s: 'phone' }); // only mute the PC once the phone plays
-    }, (err) => {
-      if (turn !== this.turn || err.name !== 'NotAllowedError') return;
-      send({ t: 'sound', s: 'pc' }); this.asked = false;
-      this.blocked = true; flash('Touch the screen to hear your PC', 3000); // browsers want a touch first
-    });
+    if (on && !this.ctx) this.start();
+    if (!on && this.ctx) this.stop();
+    const plays = on && this.open && !!this.node && this.ctx.state === 'running';
+    const want = plays ? this.where : 'pc';
+    if (this.open && want !== this.asked && send({ t: 'sound', s: want })) this.asked = want;
+    if (plays) this.taps = 0;
   },
-  set(where) { this.where = where; store.set('sound', where); this.draw(); this.apply(); },
-  failed() { this.where = 'pc'; this.draw(); this.apply(); flash("Your PC can't send its sound right now", 3000); },
+  start() {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx || !window.AudioWorkletNode) { this.where = 'pc'; this.draw(); flash("This browser can't play your PC's sound", 3000); return; }
+    let ctx;
+    try { ctx = new Ctx({ sampleRate: 48000, latencyHint: 'interactive' }); } catch { ctx = new Ctx(); }
+    this.ctx = ctx;
+    ctx.onstatechange = () => { if (ctx === this.ctx) this.sync(); }; // a phone call stops it, for example
+    ctx.resume().catch(() => {});
+    ctx.audioWorklet.addModule('/player.js').then(() => {
+      if (ctx !== this.ctx) return;
+      const node = this.node = new AudioWorkletNode(ctx, 'player', { numberOfInputs: 0, outputChannelCount: [2] });
+      node.port.onmessage = (e) => this.heard(e.data);
+      node.connect(ctx.destination);
+      this.sync();
+    }).catch(() => { if (ctx === this.ctx) this.failed(); });
+    setTimeout(() => { // browsers want a touch first
+      if (ctx === this.ctx && ctx.state !== 'running' && !this.told) { this.told = true; flash('Touch the screen to hear your PC', 3000); }
+    }, 800);
+  },
+  stop() {
+    const ctx = this.ctx;
+    this.ctx = this.node = null; this.wait = 0; this.sum = null;
+    ctx.close().catch(() => {});
+  },
+  // tap: browsers start sound only in a touch. iPhones sometimes never wake a player
+  // again after a call, so after a few touches there is a new one.
+  tap() {
+    if (this.where === 'pc' || (this.ctx && this.ctx.state === 'running')) return;
+    if (this.ctx && ++this.taps > 2) { this.taps = 0; this.stop(); }
+    if (this.ctx) this.ctx.resume().catch(() => {}); else this.sync();
+  },
+  opened() { this.open = true; this.asked = 'pc'; if (this.node) this.node.port.postMessage('new'); if (this.ctx) this.ctx.resume().catch(() => {}); this.sync(); },
+  gone() { this.open = false; this.asked = 'pc'; this.wait = 0; this.sum = null; },
+  play(b) { if (this.node) this.node.port.postMessage(b, [b]); },
+
+  check() { if (this.node && this.asked !== 'pc') this.node.port.postMessage('how'); },
+  heard(m) {
+    this.wait = m.n ? m.wait : 0;
+    if (!m.n || !this.ctx) return;
+    const s = this.sum = this.sum || { secs: 0, wait: 0, gaps: 0, skips: 0, lost: 0 };
+    s.secs++; s.wait += m.wait; s.gaps += m.gaps; s.skips += m.skips; s.lost += m.lost;
+    if (s.secs < 15) return;
+    send({ t: 'heard', x: s.wait / s.secs, y: 1000 * (this.ctx.outputLatency || this.ctx.baseLatency || 0), n: s.gaps, i: s.skips, c: s.lost });
+    this.sum = null;
+  },
+
+  set(where) { this.where = where; store.set('sound', where); this.draw(); this.sync(); },
+  failed() { this.where = 'pc'; this.draw(); this.sync(); flash("Your PC can't send its sound right now", 3000); },
   draw() {
     document.querySelectorAll('[data-sound]').forEach((b) => mark(b, b.dataset.sound === this.where));
     $('volRow').hidden = this.where === 'phone'; $('volHint').hidden = this.where !== 'phone';
   },
 };
 document.querySelectorAll('[data-sound]').forEach((b) => (b.onclick = () => sound.set(b.dataset.sound)));
-document.addEventListener('touchend', () => { // also after a phone call stopped it
-  if (sound.blocked || (sound.asked && audio.paused && audio.srcObject)) sound.apply();
-}, true);
+document.addEventListener('touchend', () => sound.tap(), true);
+document.addEventListener('click', () => sound.tap(), true);
 
 // ---------- PC volume ----------
 // Phone browsers keep the side buttons to themselves (no event, and a page's

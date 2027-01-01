@@ -44,3 +44,29 @@ func TestMediaConnSkipsBadPackets(t *testing.T) {
 		}
 	}
 }
+
+// A phone that only gives a made-up name still gets its packets prioritized.
+func TestPriorityWithoutAddress(t *testing.T) {
+	n, err := newMediaNet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := n.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+	c, here := u.(*mediaConn), net.IPv4(127, 0, 0, 1)
+	to := netip.MustParseAddrPort("127.0.0.1:40123")
+	c.WriteToAddrPort([]byte("hello"), to)
+	if got := sentTo(here, 40123); !got.Equal(here) {
+		t.Errorf("the phone is at %v, want %v", got, here)
+	}
+	if got := sentTo(here, 40124); got != nil {
+		t.Errorf("another port gives %v", got)
+	}
+	hello := []byte("hello")
+	if got := testing.AllocsPerRun(100, func() { c.WriteToAddrPort(hello, to) }); got > 0 {
+		t.Errorf("%v allocations for each packet", got)
+	}
+}

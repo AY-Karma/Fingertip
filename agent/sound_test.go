@@ -12,7 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -26,109 +25,121 @@ func tone(ms int, loud float64) []byte {
 	return b
 }
 
-func needFFmpeg(t *testing.T) string {
-	ff := findFFmpeg()
-	if ff == "" {
-		t.Skip("no ffmpeg here")
-	}
-	return ff
+// heard is a phone that notes the packets it gets.
+type heard struct {
+	mu     sync.Mutex
+	got    [][]byte
+	queue  uint64
+	closed bool
 }
 
-// Silence stops the flow after a moment, and every sound ends on a whole packet.
-func TestSoundFeeder(t *testing.T) {
-	var got bytes.Buffer
-	f := feeder{w: &got}
+func (h *heard) Send(b []byte) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.got = append(h.got, b)
+	return nil
+}
+func (h *heard) BufferedAmount() uint64 { return h.queue }
+func (h *heard) ReadyState() webrtc.DataChannelState {
+	if h.closed {
+		return webrtc.DataChannelStateClosed
+	}
+	return webrtc.DataChannelStateOpen
+}
+
+func soundTo(h *heard) *soundSender {
+	o := &soundSender{}
+	var l soundLink = h
+	o.link.Store(&l)
+	return o
+}
+
+// Silence stops the flow after a moment, every sound ends on a whole packet, and
+// what the Wi-Fi can't take is dropped.
+func TestSoundSender(t *testing.T) {
+	h := &heard{}
+	o := soundTo(h)
+	quiet := func(ms int) {
+		for range ms / 10 {
+			o.add(make([]byte, soundBytes))
+		}
+	}
+	quiet(1000)
+	if len(h.got) != 0 {
+		t.Error("silence is sent")
+	}
 	for range 7 {
-		f.add(tone(10, 0.5)) // 70 ms: three and a half packets
+		o.add(tone(5, 0.5))
 	}
-	f.add(nil)
-	if got.Len() != 5*len(soundPad) { // and one more, to push out the last
-		t.Errorf("after a sound: %d bytes, want 5 whole packets", got.Len())
+	o.add(nil)
+	o.add(nil)
+	if len(h.got) != 4 {
+		t.Errorf("35 ms went out in %d packets, want 4", len(h.got))
 	}
-	f.add(nil)
-	got.Reset()
-	f.add(tone(10, 0.5))
-	for range 1000 { // 10 s of a program playing silence
-		f.add(make([]byte, 10*soundRate/1000*soundAlign))
+	o.add(tone(10, 0.5))
+	quiet(10000)
+	if n := len(h.got) - 5; n < 49 || n > 51 {
+		t.Errorf("%d packets for 10 s of silence after a sound, want 50", n)
 	}
-	if ms := got.Len() / (soundRate / 1000 * soundAlign); ms > 600 || got.Len()%len(soundPad) != 0 {
-		t.Errorf("%d ms went out for 10 s of silence (%d bytes)", ms, got.Len())
+	o.add(tone(10, 0.5))
+	for i, b := range h.got {
+		if len(b) != soundPacket || binary.BigEndian.Uint32(b) != uint32(i+1) {
+			t.Fatalf("packet %d: %d bytes, number %d", i, len(b), binary.BigEndian.Uint32(b))
+		}
 	}
-	got.Reset()
-	f.add(tone(20, 0.5))
-	if got.Len() != len(soundPad) {
-		t.Error("sound after silence doesn't get through")
+	if s := binary.BigEndian.Uint16(h.got[len(h.got)-1][4:]); s != 3 {
+		t.Errorf("sound %d, want the third", s)
 	}
-}
-
-type packets []*rtp.Packet
-
-func (p *packets) WriteRTP(r *rtp.Packet) error { *p = append(*p, r); return nil }
-
-func TestSoundTimes(t *testing.T) {
-	var got packets
-	o, at := soundSender{track: &got}, time.Now()
-	for _, after := range []int{0, 20, 35, 5, 5000} { // the last one after 5 s of silence
-		at = at.Add(time.Duration(after) * time.Millisecond)
-		o.send([]byte{1}, at)
-	}
-	var steps []uint32
-	for i := 1; i < len(got); i++ {
-		steps = append(steps, (got[i].Timestamp-got[i-1].Timestamp)/48)
-	}
-	if want := []uint32{20, 20, 20, 5000}; !slices.Equal(steps, want) {
-		t.Errorf("packets are %v ms apart, want %v", steps, want)
-	}
-	if !got[4].Marker || got[3].Marker || got[4].SequenceNumber != got[0].SequenceNumber+4 {
-		t.Error("wrong marker or number")
+	h.queue = soundQueue
+	n := len(h.got)
+	o.add(tone(10, 0.5))
+	if len(h.got) != n {
+		t.Error("sound piles up while the Wi-Fi is stuck")
 	}
 }
 
-// Sound from the PC reaches the phone as Opus, only while it's wanted, and the
-// PC's own speakers are muted and unmuted as chosen.
+// web/player.js, as the phone runs it: the right sound, never far behind, whatever
+// the Wi-Fi does.
+func TestSoundPlayer(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("no Node.js here")
+	}
+	h := &heard{}
+	o := soundTo(h)
+	pcm := tone(20000, 0.5)
+	for i := 0; i < len(pcm); i += soundBytes {
+		o.add(pcm[i : i+soundBytes])
+	}
+	file := filepath.Join(t.TempDir(), "packets")
+	os.WriteFile(file, bytes.Join(h.got, nil), 0o600)
+	out, err := exec.Command(node, "player_test.js", file).CombinedOutput()
+	t.Logf("%s", out)
+	if err != nil {
+		t.Error(err)
+	}
+}
+
+func BenchmarkSoundCoder(b *testing.B) {
+	c, pcm := newSoundCoder(), tone(10, 0.5)
+	for b.Loop() {
+		c.packet(1, 1, pcm)
+	}
+}
+
+// Sound from the PC reaches the phone, only while it's wanted, and the PC's own
+// speakers are muted and unmuted as chosen.
 func TestSoundReachesPhone(t *testing.T) {
-	ff := needFFmpeg(t)
 	silencedFile = filepath.Join(t.TempDir(), "muted.json")
 	defer func() { silencedFile = "" }()
-	phone, err := loopbackAPI(t, true).NewPeerConnection(webrtc.Configuration{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer phone.Close()
-	for _, k := range []webrtc.RTPCodecType{webrtc.RTPCodecTypeVideo, webrtc.RTPCodecTypeAudio} {
-		phone.AddTransceiverFromKind(k, webrtc.RTPTransceiverInit{Direction: webrtc.RTPTransceiverDirectionRecvonly})
-	}
+	var s soundState
+	h := &heard{}
+	var l soundLink = h
+	s.out.link.Store(&l)
 	var mu sync.Mutex
-	heard, stream := 0, ""
-	count := func() int { mu.Lock(); defer mu.Unlock(); return heard }
-	phone.OnTrack(func(tr *webrtc.TrackRemote, _ *webrtc.RTPReceiver) {
-		for {
-			if _, _, err := tr.ReadRTP(); err != nil {
-				return
-			}
-			if tr.Codec().MimeType == webrtc.MimeTypeOpus {
-				mu.Lock()
-				heard++
-				stream = tr.StreamID()
-				mu.Unlock()
-			}
-		}
-	})
-	offer, _ := phone.CreateOffer(nil)
-	g := webrtc.GatheringCompletePromise(phone)
-	phone.SetLocalDescription(offer)
-	<-g
-	s, _ := agentSession(t, *phone.LocalDescription(), func(a webrtc.SessionDescription) {
-		if err := phone.SetRemoteDescription(a); err != nil {
-			t.Fatal(err)
-		}
-	})
-	defer s.pc.Close()
-	if s.sound.track == nil {
-		t.Fatal("no sound track")
-	}
+	count := func() int { h.mu.Lock(); defer h.mu.Unlock(); return len(h.got) }
 	muted := map[string]bool{}
-	s.sound.mute = func(id string, m bool) (bool, error) {
+	s.mute = func(id string, m bool) (bool, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		was := muted[id]
@@ -136,7 +147,7 @@ func TestSoundReachesPhone(t *testing.T) {
 		return was != m, nil
 	}
 	isMuted := func() bool { mu.Lock(); defer mu.Unlock(); return muted["speakers"] }
-	s.sound.capture = func(stop <-chan struct{}, opened func(string), got func([]byte)) error {
+	s.capture = func(stop <-chan struct{}, opened func(string), got func([]byte)) error {
 		opened("speakers")
 		for t := time.NewTicker(10 * time.Millisecond); ; {
 			select {
@@ -149,48 +160,41 @@ func TestSoundReachesPhone(t *testing.T) {
 		}
 	}
 	fail := func(err error) { t.Error(err) }
-
-	time.Sleep(200 * time.Millisecond)
-	if count() != 0 {
-		t.Error("sound before it was asked for")
-	}
 	t0 := time.Now()
-	s.sound.set(ff, onBoth, fail)
-	waitFor(t, "sound", func() bool { return count() > 50 })
-	t.Logf("50 packets after %v", time.Since(t0))
-	time.Sleep(3 * time.Second) // packet numbers must go on after a break, not start again
+	s.set(onBoth, fail)
+	waitFor(t, "sound", func() bool { return count() > 0 })
+	t.Logf("first packet after %v", time.Since(t0))
+	waitFor(t, "more", func() bool { return count() > 20 })
 	if isMuted() {
 		t.Error("PC muted although both should play")
 	}
-	if stream == "fingertip" {
-		t.Error("sound and picture share a stream: the picture would wait for the sound")
-	}
-	s.sound.set(ff, onPhone, fail)
+	s.set(onPhone, fail)
 	if _, err := os.Stat(silencedFile); err != nil || !isMuted() {
 		t.Error("PC not muted, or not written down")
 	}
-	s.sound.set(ff, onPC, fail)
+	s.set(onPC, fail)
 	if isMuted() {
 		t.Error("PC still muted")
 	}
-	<-s.sound.done
-	time.Sleep(50 * time.Millisecond)
+	<-s.done
 	n := count()
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
 	if count() != n {
 		t.Error("sound goes on after it was turned off")
 	}
-	t0 = time.Now()
-	s.sound.set(ff, onPhone, fail) // and again, until the phone leaves
+	s.set(onPhone, fail) // and again, until the phone leaves
 	waitFor(t, "sound again", func() bool { return count() > n+20 && isMuted() })
-	if took := time.Since(t0); took > 2500*time.Millisecond {
-		t.Errorf("sound comes back only after %v", took)
-	}
-	s.sound.end()
+	s.end()
 	if _, err := os.Stat(silencedFile); err == nil || isMuted() {
 		t.Error("the PC stays muted after the phone left")
 	}
-	s.sound.set(ff, onPhone, fail)
+	<-s.done
+	for i, b := range h.got { // numbers must go on after a break, or the phone drops them as old
+		if binary.BigEndian.Uint32(b) != uint32(i+1) {
+			t.Fatalf("packet %d has number %d", i+1, binary.BigEndian.Uint32(b))
+		}
+	}
+	s.set(onPhone, fail)
 	if isMuted() {
 		t.Error("muted after the end")
 	}
@@ -246,19 +250,6 @@ func TestUnmuteUnplugged(t *testing.T) {
 	}
 }
 
-type stuck struct{ end chan struct{} }
-
-func (s stuck) Write([]byte) (int, error) { <-s.end; return 0, os.ErrClosed }
-
-func TestHangingEncoder(t *testing.T) {
-	end := make(chan struct{})
-	g := hangGuard{w: stuck{end}, t: time.AfterFunc(soundHang, func() { close(end) })}
-	t0 := time.Now()
-	if _, err := g.Write(nil); err == nil || time.Since(t0) > soundHang+time.Second {
-		t.Errorf("%v after %v", err, time.Since(t0))
-	}
-}
-
 // TestRealSound plays a note too soft to hear and listens for it, also while the
 // PC is muted. Only with FINGERTIP_SOUND set: it mutes the PC for a second.
 func TestRealSound(t *testing.T) {
@@ -267,9 +258,12 @@ func TestRealSound(t *testing.T) {
 	}
 	wav := filepath.Join(t.TempDir(), "note.wav")
 	pcm := tone(6000, 0.002)
-	head := wavHead()
-	binary.LittleEndian.PutUint32(head[40:], uint32(len(pcm)))
-	binary.LittleEndian.PutUint32(head[4:], uint32(len(pcm)+36))
+	head := binary.LittleEndian.AppendUint32([]byte("RIFF"), uint32(len(pcm)+36))
+	head = append(append(head, "WAVEfmt "...), 16, 0, 0, 0, 1, 0, 2, 0)
+	head = binary.LittleEndian.AppendUint32(head, soundRate)
+	head = binary.LittleEndian.AppendUint32(head, soundRate*soundAlign)
+	head = append(head, soundAlign, 0, 16, 0, 'd', 'a', 't', 'a')
+	head = binary.LittleEndian.AppendUint32(head, uint32(len(pcm)))
 	os.WriteFile(wav, append(head, pcm...), 0o600)
 	play := exec.Command("powershell", "-NoProfile", "-Command", "(New-Object Media.SoundPlayer '"+wav+"').PlaySync()")
 	play.Start()

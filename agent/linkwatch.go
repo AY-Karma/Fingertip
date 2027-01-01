@@ -11,7 +11,6 @@ package main
 import (
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/pion/interceptor"
@@ -93,19 +92,9 @@ type arrival struct {
 	again    bool
 }
 
-// pictureHold is how long the phone shows pictures late, in 10 ms, to match the
-// sound it plays. Browsers keep sound back against unsteady Wi-Fi, and pictures not
-// at all. 0, the usual: every picture is shown at once.
-var pictureHold atomic.Uint32
-
-const maxHold = 300 // ms
-
 var clockStart = time.Now() // the monotonic clock, so setting the PC's time does no harm
 
 func (m *linkMeter) BindLocalStream(info *interceptor.StreamInfo, w interceptor.RTPWriter) interceptor.RTPWriter {
-	if isSound(info) {
-		return w // a trickle; the video tells more about the link
-	}
 	var id, playout uint8 // 0: the phone doesn't know it
 	for _, e := range info.RTPHeaderExtensions {
 		switch e.URI {
@@ -117,8 +106,7 @@ func (m *linkMeter) BindLocalStream(info *interceptor.StreamInfo, w interceptor.
 	}
 	return interceptor.RTPWriterFunc(func(h *rtp.Header, b []byte, a interceptor.Attributes) (int, error) {
 		if playout != 0 {
-			d := pictureHold.Load() // the least and the most, 12 bits each
-			if err := h.SetExtension(playout, []byte{byte(d >> 4), byte(d<<4 | d>>8), byte(d)}); err != nil {
+			if err := h.SetExtension(playout, []byte{0, 0, 0}); err != nil {
 				return 0, err
 			}
 		}

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"slices"
 	"strings"
 	"testing"
@@ -226,23 +225,5 @@ func TestStepsFollowTheMeasuredSpeed(t *testing.T) {
 	}
 	if i := up(6000, 20); i != 4 {
 		t.Errorf("room for 6 Mbit/s: tried step %d, which needs 7", i)
-	}
-}
-
-// The picture waits for the sound only while asked to.
-func TestPictureHold(t *testing.T) {
-	defer pictureHold.Store(0)
-	var got []byte
-	w := (&linkMeter{}).BindLocalStream(&interceptor.StreamInfo{SSRC: 1, RTPHeaderExtensions: []interceptor.RTPHeaderExtension{{URI: playoutURI, ID: 4}}},
-		interceptor.RTPWriterFunc(func(h *rtp.Header, _ []byte, _ interceptor.Attributes) (int, error) {
-			got = h.GetExtension(4)
-			return 0, nil
-		}))
-	for ms, want := range map[uint32][]byte{0: {0, 0, 0}, 80: {0, 0x80, 8}, 300: {1, 0xe0, 30}} {
-		pictureHold.Store(ms / 10)
-		w.Write(&rtp.Header{Version: 2, SSRC: 1}, nil, nil)
-		if !bytes.Equal(got, want) {
-			t.Errorf("%d ms: %x, want %x", ms, got, want)
-		}
 	}
 }
