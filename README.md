@@ -225,6 +225,8 @@ Tap the speaker icon and choose where the sound plays. The phone remembers it.
 | **Phone** | The PC is muted and the phone plays. Leaving Fingertip unmutes the PC. | The phone's side buttons |
 | **Both** | Both play. The phone is slightly behind. | Side buttons for the phone, slider for the PC |
 
+While the phone plays, its picture waits a little so that it matches the sound. The pointer doesn't wait. Bluetooth headphones add a delay of their own, which Fingertip can't see. Playing on the phone with the PC silent needs Windows 10 version 2004 or newer.
+
 The side buttons can't change the PC's volume, because phone browsers don't tell a page about them.
 
 </details>
